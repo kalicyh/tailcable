@@ -16,9 +16,11 @@ use tracing::{info, warn};
 
 use crate::cli::{
     parse_port_spec, parse_remote_target, parse_vid_pid, resolve_ipc_endpoint, AttachArgs, Cli,
-    Commands, DetachArgs, ExecArgs, FastpathArgs, FastpathCommands, RemoteArgs, RemoteCommands,
-    ShareArgs, UnshareArgs, UpArgs, VmArgs, VmCommands,
+    Commands, DetachArgs, ExecArgs, FastpathArgs, RemoteArgs, RemoteCommands, ShareArgs,
+    UnshareArgs, UpArgs, VmArgs,
 };
+#[cfg(target_os = "macos")]
+use crate::cli::{FastpathCommands, VmCommands};
 use crate::output::{
     print_attachment_line, print_doctor_human, print_json, print_local_devices_human,
     print_peers_human, print_shared_slot_line, print_status_human,

@@ -170,6 +170,21 @@ fn config_toml_round_trip_and_validation() {
     let loaded = TailCableConfig::load_from_path(&cfg_path).expect("reload config");
     assert_eq!(loaded, cfg);
 
+    // Overwriting an existing tailcable.toml must succeed cleanly on both Unix and Windows,
+    // leaving no leftover temporary files behind.
+    cfg.hostname = "lab-host-a-updated".into();
+    cfg.derp_warn_rtt_ms = 50.0;
+    cfg.save_to_path(&cfg_path)
+        .expect("overwrite existing config");
+    let reloaded = TailCableConfig::load_from_path(&cfg_path).expect("reload overwritten config");
+    assert_eq!(reloaded, cfg);
+    let leftover_tmps = std::fs::read_dir(&dir)
+        .expect("read config dir")
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .count();
+    assert_eq!(leftover_tmps, 0, "no temporary config files should remain");
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -22,6 +22,9 @@ use crate::{DaemonError, Result};
 /// Maximum permitted byte length for a single local IPC frame (4 MiB).
 pub const MAX_IPC_FRAME_LEN: usize = 4 * 1024 * 1024;
 
+/// Default loopback TCP port used for local daemon IPC on Windows (`127.0.0.1:32419`).
+pub const DEFAULT_WINDOWS_IPC_PORT: u16 = 32419;
+
 /// Local transport endpoint used by the daemon IPC server and CLI client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcEndpoint {
@@ -42,7 +45,7 @@ impl IpcEndpoint {
     /// Builds the platform-default loopback IPC endpoint on non-Unix platforms.
     #[cfg(not(unix))]
     pub fn from_path(_path: impl Into<PathBuf>) -> Self {
-        Self::Tcp(SocketAddr::from(([127, 0, 0, 1], 32419)))
+        Self::Tcp(SocketAddr::from(([127, 0, 0, 1], DEFAULT_WINDOWS_IPC_PORT)))
     }
 }
 
@@ -270,7 +273,7 @@ impl IpcServer {
                     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                 }
 
-                let mut accept_shutdown = shutdown_rx.clone();
+                let mut accept_shutdown = shutdown_rx;
                 let accept_task = tokio::spawn(async move {
                     loop {
                         tokio::select! {
@@ -314,7 +317,7 @@ impl IpcServer {
                 }
                 let listener = TcpListener::bind(addr).await?;
                 let bound_addr = listener.local_addr()?;
-                let mut accept_shutdown = shutdown_rx.clone();
+                let mut accept_shutdown = shutdown_rx;
                 let accept_task = tokio::spawn(async move {
                     loop {
                         tokio::select! {

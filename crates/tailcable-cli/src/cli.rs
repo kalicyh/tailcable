@@ -425,7 +425,16 @@ pub fn resolve_ipc_endpoint(
             }
             return Ok(IpcEndpoint::Tcp(addr));
         }
-        return Ok(IpcEndpoint::from_path(PathBuf::from(trimmed)));
+        #[cfg(unix)]
+        {
+            return Ok(IpcEndpoint::from_path(PathBuf::from(trimmed)));
+        }
+        #[cfg(not(unix))]
+        {
+            bail!(
+                "invalid --ipc endpoint '{trimmed}' on Windows: expected loopback `host:port` (e.g. `127.0.0.1:32419`)"
+            );
+        }
     }
     Ok(IpcEndpoint::from_path(config.effective_ipc_path()))
 }

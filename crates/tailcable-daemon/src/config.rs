@@ -187,7 +187,7 @@ impl TailCableConfig {
         );
         let tmp_path = path.with_file_name(tmp_name);
 
-        {
+        let write_result = (|| -> std::io::Result<()> {
             use std::io::Write as _;
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create_new(true);
@@ -199,9 +199,18 @@ impl TailCableConfig {
             let mut file = opts.open(&tmp_path)?;
             file.write_all(serialized.as_bytes())?;
             file.sync_all()?;
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
         }
 
-        fs::rename(&tmp_path, path)?;
+        if let Err(err) = replace_file_from_temp(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -261,5 +270,33 @@ impl TailCableConfig {
         self.ipc_socket_path
             .clone()
             .unwrap_or_else(|| self.state_dir.join("tailcable.sock"))
+    }
+}
+
+/// Replaces `dest_path` with `tmp_path`, handling Windows overwrite edge cases
+/// where `std::fs::rename` can fail if the target file already exists or is read-only.
+fn replace_file_from_temp(tmp_path: &Path, dest_path: &Path) -> std::io::Result<()> {
+    match fs::rename(tmp_path, dest_path) {
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+            ) && dest_path.exists() =>
+        {
+            if let Ok(meta) = fs::metadata(dest_path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    // Windows-only: clears FILE_ATTRIBUTE_READONLY (does not apply Unix chmod 0666).
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(dest_path, perms);
+                }
+            }
+            fs::remove_file(dest_path)?;
+            fs::rename(tmp_path, dest_path)
+        }
+        Err(err) => Err(err),
     }
 }

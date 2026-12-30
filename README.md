@@ -33,6 +33,7 @@ A single `tailcable` binary embeds Tailscale `tsnet` directly (supporting both o
 | `crates/tailcable-sys` | Cross-platform `nusb` topology, Linux sysfs/VHCI, Windows `usbip-win2`/`usbipd-win`, macOS IOKit/Micro-VM/PTY fast-path, and `doctor` |
 | `crates/tailcable-daemon` | Orchestrator daemon (`tailcable.toml`, `PortStickyLeaseManager`, Control/Data servers, `PrewarmedStreamPool`, `LoopbackBridge`, `StickyAttachSupervisor`, local IPC) |
 | `crates/tailcable-cli` | Single-binary `tailcable` CLI |
+| `ui/` | Cross-platform native desktop GUI built with [Native Shell (`nsh`)](https://nsh.dev) (Win32/Direct2D on Windows, AppKit on macOS, GTK 4 on Linux) |
 | `scripts/build-macos-microvm.sh` | Automated builder for the minimal macOS `vfkit` Linux kernel (`CONFIG_USBIP_VHCI_HCD=y`) + Alpine initramfs (`adb`, `fastboot`, `dfu-util`, `esptool`, `openocd`) |
 
 ---
@@ -58,6 +59,18 @@ Optional live Tailnet FFI smoke test (requires a reusable/ephemeral Tailscale au
 ```bash
 TS_TEST_AUTHKEY=tskey-auth-... cargo test -p tailcable-net-tsnet -- --ignored
 ```
+
+## Desktop GUI (`ui/`) & Prebuilt Windows Releases
+
+TailCable ships a native desktop GUI (`ui/`, built with [Native Shell (`nsh`)](https://nsh.dev)) providing 1-click Tailscale/Headscale node control, Local USB port-sticky sharing, Remote USB sticky attach with DERP pre-flash warnings, and an interactive Driver Doctor.
+
+- **Prebuilt Windows x86_64 Release (`tailcable-<tag>-windows-x86_64.zip`)**: Includes both `tailcable-ui.exe` (double-click native Win32/Direct2D GUI with bundled CLI helper) and standalone `tailcable.exe` (zero MinGW/Go runtime DLL dependencies).
+- **Local UI Development**:
+  ```bash
+  cd ui
+  nsh check && nsh test
+  nsh run
+  ```
 
 ---
 

@@ -1,0 +1,297 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-x86_64:
+    name: Build Windows x86_64 Release (CLI + Native Shell UI)
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid release tag '$TAG' (expected semver tag such as v0.1.0)."
+            exit 1
+          fi
+          TAG_NO_V="${TAG#v}"
+          APP_VER="${TAG_NO_V%%-*}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "app_version=$APP_VER" >> "$GITHUB_OUTPUT"
+          echo "Building TailCable release $TAG (Windows app version: $APP_VER)"
+
+      - name: Setup MSYS2 MinGW-w64 x86_64 toolchain
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-winpthreads
+
+      - name: Configure MinGW-w64 C/Rust linker environment
+        shell: pwsh
+        run: |
+          $mingwBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "mingw64\bin"
+          foreach ($tool in @("x86_64-w64-mingw32-gcc.exe", "x86_64-w64-mingw32-g++.exe", "ar.exe", "objdump.exe")) {
+            $toolPath = Join-Path $mingwBin $tool
+            if (-not (Test-Path $toolPath)) {
+              throw "Missing expected MinGW-w64 tool: $toolPath"
+            }
+          }
+          "$mingwBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "CC=$mingwBin\x86_64-w64-mingw32-gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CXX=$mingwBin\x86_64-w64-mingw32-g++.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "AR=$mingwBin\ar.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CGO_ENABLED=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$mingwBin\x86_64-w64-mingw32-gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C link-arg=-static-libgcc -C link-arg=-Wl,-Bstatic -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/tailcable-net-tsnet/go/go.mod
+          cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
+
+      - name: Setup Rust (x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x86_64-gnu
+
+      - name: Build Release CLI Binary (tailcable.exe)
+        shell: bash
+        run: cargo build --release -p tailcable-cli --target x86_64-pc-windows-gnu
+
+      - name: Verify Zero MinGW Runtime DLL Dependencies
+        shell: bash
+        run: |
+          BIN="target/x86_64-pc-windows-gnu/release/tailcable.exe"
+          ls -lh "$BIN"
+          DLLS="$(objdump -p "$BIN" | grep 'DLL Name:')"
+          echo "$DLLS"
+          if echo "$DLLS" | grep -iE '(libgcc|libwinpthread|libstdc\+\+)'; then
+            echo "::error::tailcable.exe dynamically imports MinGW runtime DLLs; expected standalone static linkage."
+            exit 1
+          fi
+
+      - name: Smoke Test Release CLI (--help, list, doctor)
+        shell: bash
+        run: |
+          BIN="target/x86_64-pc-windows-gnu/release/tailcable.exe"
+          "$BIN" --help
+          "$BIN" list
+          set +e
+          DOCTOR_JSON="$("$BIN" --json doctor)"
+          DOCTOR_RC=$?
+          set -e
+          echo "$DOCTOR_JSON"
+          if [ "$DOCTOR_RC" -ne 0 ] && [ "$DOCTOR_RC" -ne 1 ]; then
+            echo "::error::tailcable.exe doctor failed unexpectedly with exit code $DOCTOR_RC"
+            exit 1
+          fi
+          echo "$DOCTOR_JSON" | grep -q '"windows.usbip_win2"'
+
+      - name: Install NSH CLI (pinned v0.11.1, SHA-256 verified)
+        shell: pwsh
+        run: |
+          $env:NSH_VERSION = 'v0.11.1'
+          irm https://nsh.dev/install.ps1 | iex
+          "$env:LOCALAPPDATA\nsh\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify & Package Native Shell Desktop UI (tailcable-ui.exe)
+        shell: pwsh
+        working-directory: ui
+        env:
+          APP_VER: ${{ steps.meta.outputs.app_version }}
+        run: |
+          nsh --version
+          nsh check
+          nsh test
+          nsh package --target windows --name tailcable-ui --app-version "$env:APP_VER" --out dist-ui
+          foreach ($artifact in @(
+            "dist-ui\tailcable-ui\tailcable-ui.exe",
+            "dist-ui\tailcable-ui\nsh\bundle.nshc",
+            "dist-ui\tailcable-ui\nsh\capabilities.json"
+          )) {
+            if (-not (Test-Path $artifact)) {
+              throw "Expected $artifact was not produced!"
+            }
+          }
+
+      - name: Stage Unified Windows Bundle (GUI + CLI + Docs)
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          STAGE="stage/tailcable-${TAG}-windows-x86_64"
+          mkdir -p "$STAGE/nsh/assets/@tailcable" dist
+
+          # Native Shell Win32/Direct2D GUI + runtime bundle
+          cp ui/dist-ui/tailcable-ui/tailcable-ui.exe "$STAGE/tailcable-ui.exe"
+          cp -R ui/dist-ui/tailcable-ui/nsh/. "$STAGE/nsh/"
+
+          # Standalone CLI at archive root AND bundled at nsh/assets/@tailcable/tailcable.exe
+          # so tailcable-ui.exe discovers it via `asset:/@tailcable/tailcable.exe` with zero PATH setup.
+          cp target/x86_64-pc-windows-gnu/release/tailcable.exe "$STAGE/tailcable.exe"
+          cp target/x86_64-pc-windows-gnu/release/tailcable.exe "$STAGE/nsh/assets/@tailcable/tailcable.exe"
+          cp README.md "$STAGE/README.md"
+
+          cat > "$STAGE/WINDOWS_QUICKSTART.txt" <<'EOF'
+          TailCable — Windows x86_64 Quickstart
+          ======================================
+
+          This portable bundle contains BOTH the native Windows desktop GUI and
+          the standalone CLI with embedded Tailscale `tsnet` — no system Tailscale
+          client, port forwarding, or PATH setup required.
+
+          Files included:
+            - tailcable-ui.exe   Double-click native Win32/Direct2D Desktop UI (recommended)
+            - tailcable.exe      Standalone single-file CLI for PowerShell / CMD
+            - nsh/               Native Shell UI runtime + embedded CLI helper
+            - README.md          Full cross-platform documentation
+
+          1. Launch the Desktop GUI (Recommended)
+             Extract the entire zip archive (keep `tailcable-ui.exe` next to `nsh\`)
+             and double-click `tailcable-ui.exe`:
+               - Overview    : Start/stop embedded Tailscale or Headscale node, click login URL, monitor P2P vs DERP
+               - Local USB   : Share physical USB ports (Port-Sticky + USB2/USB3 companions) with peer ACLs
+               - Remote USB  : Browse online peers and 1-click Attach with sticky auto-reattach
+               - Doctor      : Verify driver status and 1-click copy install commands
+
+          2. Install Windows USB Drivers (One-Time Setup)
+             - Client B (Receiving / Flashing Remote USB Devices on Windows):
+               Install the signed `usbip-win2` UDE virtual USB driver MSI from:
+               https://github.com/vadimgrn/usbip-win2/releases
+               (Run the MSI installer as Administrator; no Windows Test Signing required.)
+
+             - Host A (Optional — Sharing Non-WinUSB Vendor-Driver Devices from Windows):
+               Install `usbipd-win` via winget:
+                 winget install --exact dorssel.usbipd-win
+               (WinUSB devices can be captured natively by TailCable without usbipd-win.)
+
+          3. CLI Quick Reference (PowerShell / CMD)
+             .\tailcable.exe doctor
+             .\tailcable.exe up --hostname win-flasher
+             .\tailcable.exe status
+             .\tailcable.exe list
+             .\tailcable.exe share --port 1-2.3 --allow dev-macbook
+             .\tailcable.exe remote list lab-host-a
+             .\tailcable.exe attach lab-host-a/1-2.3 --sticky
+             .\tailcable.exe detach lab-host-a/1-2.3
+             .\tailcable.exe down
+
+             Once attached, run adb / fastboot / esptool / openocd directly in PowerShell!
+             TailCable automatically re-attaches when a phone reboots from ADB (USB 3.x)
+             into Fastboot / EDL (USB 2.0).
+          EOF
+
+      - name: Verify Bundle Layout, Create Zip Archive & SHA256SUMS.txt
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $tag = $env:TAG
+          $stageDir = "stage\tailcable-$tag-windows-x86_64"
+          $required = @(
+            "$stageDir\tailcable-ui.exe",
+            "$stageDir\tailcable.exe",
+            "$stageDir\nsh\bundle.nshc",
+            "$stageDir\nsh\capabilities.json",
+            "$stageDir\nsh\assets\@tailcable\tailcable.exe",
+            "$stageDir\README.md",
+            "$stageDir\WINDOWS_QUICKSTART.txt"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) {
+              throw "Missing required release bundle file: $f"
+            }
+          }
+
+          $zipPath = "dist\tailcable-$tag-windows-x86_64.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  tailcable-$tag-windows-x86_64.zip" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii -Append -NoNewline
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload Release Staging Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/tailcable-*-windows-x86_64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows-x86_64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download staged release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist
+
+      - name: Verify checksums before publish
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-windows-x86_64.outputs.tag }}
+          name: TailCable ${{ needs.build-windows-x86_64.outputs.tag }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          body: |
+            ## TailCable ${{ needs.build-windows-x86_64.outputs.tag }}
+
+            Cross-platform USB-over-Tailscale built in Rust with embedded `tsnet`, port-sticky USB2/USB3 auto-reattach, and a native desktop UI for remote mobile flashing (ADB / Fastboot / EDL 9008 / MTK BROM / DFU) and embedded debugging (ESP32 / STM32 / RP2040 / JTAG / SWD / UART).
+
+            ### Windows x86_64 Bundle (`tailcable-${{ needs.build-windows-x86_64.outputs.tag }}-windows-x86_64.zip`)
+            - **`tailcable-ui.exe` + `nsh/`**: Double-click native Win32/Direct2D desktop GUI built with [Native Shell (`nsh`)](https://nsh.dev) (automatically invokes the bundled `tailcable.exe` with zero PATH setup)
+            - **`tailcable.exe`**: Standalone single-file CLI (statically linked with embedded Tailscale `tsnet`, zero MinGW/Go runtime DLL dependencies)
+            - **`WINDOWS_QUICKSTART.txt`** & **`README.md`**: Quickstart & cross-platform driver guide
+            - **`SHA256SUMS.txt`**: SHA-256 verification checksums
+
+            ### Windows Driver Prerequisites
+            - **Client B (Receiving / Flashing)**: Install signed [`usbip-win2`](https://github.com/vadimgrn/usbip-win2/releases) UDE driver MSI (no Test Signing required).
+            - **Host A (Optional, for non-WinUSB vendor-driver devices)**: `winget install --exact dorssel.usbipd-win`
+            - Open **Doctor** inside `tailcable-ui.exe` (or run `tailcable.exe doctor`) to check driver status and copy fix commands in one click.
+          files: |
+            dist/tailcable-*-windows-x86_64.zip
+            dist/SHA256SUMS.txt

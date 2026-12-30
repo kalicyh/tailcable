@@ -295,6 +295,43 @@ impl NusbBackend {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    async fn windows_control_interface(
+        &self,
+        recipient: Recipient,
+        index: u16,
+    ) -> Result<nusb::Interface, TransferError> {
+        if recipient == Recipient::Interface {
+            let iface_num = (index & 0xff) as u8;
+            return self
+                .ensure_interface(iface_num)
+                .await
+                .map_err(|_| TransferError::InvalidArgument);
+        }
+
+        // Reuse an already-claimed WinUSB interface when available (e.g. ADB on composite interface 1).
+        if let Some(iface) = self.interfaces.read().await.values().next().cloned() {
+            return Ok(iface);
+        }
+
+        // Otherwise try interface 0 first, then any other known interface in the active config.
+        let mut candidates = vec![0u8];
+        {
+            let guard = self.cache.read().expect("topology cache lock poisoned");
+            for meta in guard.endpoints.values() {
+                if !candidates.contains(&meta.interface_number) {
+                    candidates.push(meta.interface_number);
+                }
+            }
+        }
+        for iface_num in candidates {
+            if let Ok(iface) = self.ensure_interface(iface_num).await {
+                return Ok(iface);
+            }
+        }
+        Err(TransferError::InvalidArgument)
+    }
+
     async fn execute_control_in(
         &self,
         ctrl: ControlIn,
@@ -319,15 +356,28 @@ impl NusbBackend {
 
         #[cfg(target_os = "windows")]
         let fut = async {
-            let iface_num = if ctrl.recipient == Recipient::Interface {
-                (ctrl.index & 0xff) as u8
-            } else {
-                0
-            };
-            let iface = match self.ensure_interface(iface_num).await {
-                Ok(i) => i,
-                Err(_) => return Err(TransferError::InvalidArgument),
-            };
+            // Standard GET_DESCRIPTOR works via HubPort on Windows without claiming any WinUSB
+            // interface (critical for composite Android phones where interface 0 is MTP).
+            if ctrl.control_type == ControlType::Standard
+                && ctrl.recipient == Recipient::Device
+                && ctrl.request == 0x06
+            {
+                let desc_type = (ctrl.value >> 8) as u8;
+                let desc_index = (ctrl.value & 0xff) as u8;
+                let mut data = self
+                    .device
+                    .get_descriptor(desc_type, desc_index, ctrl.index, timeout)
+                    .await
+                    .map_err(|err| match err {
+                        nusb::GetDescriptorError::Transfer(te) => te,
+                        nusb::GetDescriptorError::InvalidDescriptor => TransferError::Fault,
+                    })?;
+                data.truncate(usize::from(ctrl.length));
+                return Ok(data);
+            }
+            let iface = self
+                .windows_control_interface(ctrl.recipient, ctrl.index)
+                .await?;
             iface.control_in(ctrl, timeout).await
         };
 
@@ -362,15 +412,9 @@ impl NusbBackend {
 
         #[cfg(target_os = "windows")]
         let fut = async {
-            let iface_num = if ctrl.recipient == Recipient::Interface {
-                (ctrl.index & 0xff) as u8
-            } else {
-                0
-            };
-            let iface = match self.ensure_interface(iface_num).await {
-                Ok(i) => i,
-                Err(_) => return Err(TransferError::InvalidArgument),
-            };
+            let iface = self
+                .windows_control_interface(ctrl.recipient, ctrl.index)
+                .await?;
             iface.control_out(ctrl, timeout).await
         };
 
@@ -601,6 +645,25 @@ impl UsbDeviceBackend for NusbBackend {
 
     async fn set_configuration(&self, configuration: u8) -> Result<(), UsbTransferError> {
         debug!(configuration, "executing native nusb set_configuration");
+
+        // WinUSB does not support changing configurations via set_configuration(), yet USB/IP
+        // clients (vhci_hcd / usbip-win2) always send SET_CONFIGURATION for the already-active
+        // configuration during enumeration. Succeed cleanly when it already matches.
+        #[cfg(target_os = "windows")]
+        if self
+            .device
+            .active_configuration()
+            .ok()
+            .map(|c| c.configuration_value())
+            == Some(configuration)
+        {
+            debug!(
+                configuration,
+                "WinUSB set_configuration is a no-op because requested configuration is already active"
+            );
+            return Ok(());
+        }
+
         // Drop all open endpoints and claimed interfaces before switching configurations.
         {
             let mut eps = self.endpoints.write().await;
@@ -610,12 +673,29 @@ impl UsbDeviceBackend for NusbBackend {
             let mut ifaces = self.interfaces.write().await;
             ifaces.clear();
         }
-        self.device
-            .set_configuration(configuration)
-            .await
-            .map_err(map_nusb_error)?;
-        self.refresh_cache();
-        Ok(())
+        match self.device.set_configuration(configuration).await {
+            Ok(()) => {
+                self.refresh_cache();
+                Ok(())
+            }
+            Err(err)
+                if err.kind() == nusb::ErrorKind::Unsupported
+                    && self
+                        .device
+                        .active_configuration()
+                        .ok()
+                        .map(|c| c.configuration_value())
+                        == Some(configuration) =>
+            {
+                debug!(
+                    configuration,
+                    "set_configuration unsupported by OS driver, but requested configuration is already active"
+                );
+                self.refresh_cache();
+                Ok(())
+            }
+            Err(err) => Err(map_nusb_error(err)),
+        }
     }
 
     async fn set_alt_setting(

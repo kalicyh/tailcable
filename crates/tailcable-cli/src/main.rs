@@ -118,6 +118,8 @@ mod tests {
             ok,
             IpcEndpoint::Tcp("127.0.0.1:32419".parse::<SocketAddr>().unwrap())
         );
+        #[cfg(not(unix))]
+        assert!(resolve_ipc_endpoint(Some("/tmp/not-a-tcp-addr.sock"), &cfg).is_err());
     }
 
     #[test]
@@ -394,9 +396,12 @@ mod tests {
             }])
             .await;
 
+        #[cfg(unix)]
         let host_ipc_endpoint = IpcEndpoint::from_path(tmp.path().join("host-a.sock"));
+        #[cfg(not(unix))]
+        let host_ipc_endpoint = IpcEndpoint::Tcp("127.0.0.1:0".parse().unwrap());
         let host_services = host_daemon
-            .start_services(Arc::new(NoopDataHandler), host_ipc_endpoint.clone())
+            .start_services(Arc::new(NoopDataHandler), host_ipc_endpoint)
             .await
             .unwrap();
         let host_ipc = host_services.ipc.endpoint().clone();
@@ -422,17 +427,29 @@ mod tests {
             ..TailCableConfig::default()
         };
         let client_daemon = TailCableDaemon::new(client_cfg, client_transport.clone()).unwrap();
+        #[cfg(unix)]
         let client_ipc_endpoint = IpcEndpoint::from_path(tmp.path().join("client-b.sock"));
+        #[cfg(not(unix))]
+        let client_ipc_endpoint = IpcEndpoint::Tcp("127.0.0.1:0".parse().unwrap());
         let client_services = client_daemon
-            .start_services(Arc::new(NoopDataHandler), client_ipc_endpoint.clone())
+            .start_services(Arc::new(NoopDataHandler), client_ipc_endpoint)
             .await
             .unwrap();
         let client_ipc = client_services.ipc.endpoint().clone();
 
         // 1. CLI `list` and `share --port 2-3 --allow dev-macbook` on Host A
         run_list(&host_ipc, true).await.unwrap();
-        // Also verify `list` falls back cleanly when daemon IPC socket doesn't exist!
+        // Also verify `list` falls back cleanly when daemon IPC endpoint is unreachable!
+        #[cfg(unix)]
         let missing_ipc = IpcEndpoint::from_path(tmp.path().join("nonexistent.sock"));
+        #[cfg(not(unix))]
+        let missing_ipc = {
+            // Allocate and immediately drop an ephemeral loopback listener to get a closed port.
+            let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_addr = probe.local_addr().unwrap();
+            drop(probe);
+            IpcEndpoint::Tcp(closed_addr)
+        };
         run_list(&missing_ipc, true).await.unwrap();
 
         let share_cli = Cli::try_parse_from([

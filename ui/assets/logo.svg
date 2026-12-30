@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="tc-bg" x1="48" y1="32" x2="464" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1d4ed8"/>
+      <stop offset="55%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+    <linearGradient id="tc-glow" x1="128" y1="128" x2="384" y2="384" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#tc-bg)"/>
+  <rect x="28" y="28" width="456" height="456" rx="108" stroke="url(#tc-glow)" stroke-width="8"/>
+  <!-- Mesh dots -->
+  <circle cx="148" cy="156" r="20" fill="#93c5fd"/>
+  <circle cx="364" cy="156" r="20" fill="#93c5fd"/>
+  <circle cx="148" cy="356" r="20" fill="#93c5fd" fill-opacity="0.65"/>
+  <circle cx="364" cy="356" r="20" fill="#4ade80"/>
+  <!-- Mesh bridge lines -->
+  <path d="M168 156H344" stroke="#ffffff" stroke-opacity="0.35" stroke-width="10" stroke-linecap="round" stroke-dasharray="14 14"/>
+  <path d="M168 356H344" stroke="#ffffff" stroke-opacity="0.35" stroke-width="10" stroke-linecap="round"/>
+  <!-- Central USB-C / Trident bolt -->
+  <path d="M256 116V372" stroke="#ffffff" stroke-width="26" stroke-linecap="round"/>
+  <path d="M256 116L224 156H288L256 116Z" fill="#ffffff"/>
+  <path d="M256 268L188 224V184" stroke="#ffffff" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="188" cy="176" r="18" fill="#ffffff"/>
+  <path d="M256 296L324 252V216" stroke="#ffffff" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="306" y="192" width="36" height="36" rx="8" fill="#ffffff"/>
+  <circle cx="256" cy="378" r="26" fill="#4ade80" stroke="#ffffff" stroke-width="10"/>
+</svg>

@@ -36,7 +36,7 @@ pub use control::{
 };
 pub use ipc::{
     IpcClient, IpcEndpoint, IpcHandler, IpcRequest, IpcResponse, IpcServer, IpcServerHandle,
-    LocalAttachmentInfo, LocalUsbDeviceInfo,
+    LocalAttachmentInfo, LocalUsbDeviceInfo, DEFAULT_WINDOWS_IPC_PORT,
 };
 pub use lease::{
     AcquireLeaseOutcome, ConsumedSessionToken, FastPathOutcome, LeaseManagerConfig,

@@ -1,0 +1,38 @@
+{
+  "name": "TailCable",
+  "id": "dev.tailcable.app",
+  "version": "0.1.0",
+  "build": 1,
+  "icon": "assets/logo.svg",
+  "theme": "theme.json",
+  "singleInstance": true,
+  "window": {
+    "title": "TailCable",
+    "defaultSize": { "width": 1140, "height": 760 },
+    "minSize": { "width": 880, "height": 580 }
+  },
+  "application": {
+    "quitMode": "lastWindowClosed"
+  },
+  "capabilities": {
+    "process": {
+      "execute": [
+        "tailcable",
+        "tailcable.exe",
+        "asset:/@tailcable/tailcable",
+        "asset:/@tailcable/tailcable.exe"
+      ],
+      "env": [
+        "TAILCABLE_BIN",
+        "TAILCABLE_IPC",
+        "TAILCABLE_CONFIG",
+        "TS_AUTHKEY"
+      ]
+    },
+    "clipboard": true,
+    "openUrl": {
+      "schemes": ["https", "http"]
+    },
+    "windows": true
+  }
+}
