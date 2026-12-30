@@ -1,0 +1,28 @@
+[package]
+name = "tailcable-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Single-binary CLI for TailCable — cross-platform USB-over-Tailscale for remote flashing and embedded debugging"
+
+[[bin]]
+name = "tailcable"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tailcable-daemon = { path = "../tailcable-daemon" }
+tailcable-net = { path = "../tailcable-net" }
+tailcable-proto = { path = "../tailcable-proto" }
+tailcable-sys = { path = "../tailcable-sys" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+tempfile = "3"

@@ -1,0 +1,21 @@
+[package]
+name = "tailcable-usbip"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust async USB/IP v1.1.1 host server engine and nusb backend for TailCable"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+dashmap = "6"
+futures-util = { version = "0.3", features = ["sink"] }
+nusb = { version = "0.2", features = ["tokio"] }
+tailcable-usbip-proto = { path = "../tailcable-usbip-proto" }
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }

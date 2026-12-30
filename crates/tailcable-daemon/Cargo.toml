@@ -1,0 +1,27 @@
+[package]
+name = "tailcable-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Transport-agnostic TailCable daemon: port-sticky leases, control plane RPC, loopback data bridge, and local IPC"
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+nusb = { version = "0.2.11", features = ["tokio"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tailcable-net = { path = "../tailcable-net" }
+tailcable-net-tsnet = { path = "../tailcable-net-tsnet" }
+tailcable-proto = { path = "../tailcable-proto" }
+tailcable-sys = { path = "../tailcable-sys" }
+tailcable-usbip = { path = "../tailcable-usbip" }
+tailcable-usbip-proto = { path = "../tailcable-usbip-proto" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true, features = ["codec"] }
+toml = { workspace = true }
+tracing = { workspace = true }

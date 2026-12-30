@@ -1,0 +1,540 @@
+//! TailCable daemon core and live runtime orchestration.
+//!
+//! Coordinates persistent `tailcable.toml` configuration, the Port-Sticky USB
+//! lease state machine (`PortStickyLeaseManager`), Control Plane RPC & push
+//! events (`ControlServer` / `ControlClient`), client Loopback TCP Bridge +
+//! pre-warmed stream pool + host Data Plane listener (`bridge`), local CLI
+//! IPC (`ipc`), and concrete `tsnet` / `usbip` / `tailcable-sys` runtime wiring (`runtime`).
+
+pub mod bridge;
+pub mod config;
+pub mod control;
+pub mod ipc;
+pub mod lease;
+pub mod runtime;
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tailcable_net::MeshTransport;
+use tailcable_proto::ControlError;
+use tailcable_sys::{ClientVhciAdapter, TopologyProvider};
+use tailcable_usbip::DeviceRegistry;
+use tokio::sync::{watch, Mutex};
+
+pub use bridge::{
+    BridgeStats, DataPlaneServer, DataPlaneServerHandle, DataSessionContext, DataSessionHandler,
+    LoopbackBridge, LoopbackBridgeHandle, PrewarmedStreamPool, DEFAULT_DATA_HANDSHAKE_TIMEOUT,
+    DEFAULT_PREWARM_MAX_IDLE, LOOPBACK_SOCKET_BUF_BYTES,
+};
+pub use config::{SavedShareConfig, TailCableConfig};
+pub use control::{
+    assess_link_quality, evaluate_flash_warning, AcquiredLease, ControlClient, ControlServer,
+    ControlServerConfig, ControlServerHandle, FastPathGrant, LinkAssessment,
+};
+pub use ipc::{
+    IpcClient, IpcEndpoint, IpcHandler, IpcRequest, IpcResponse, IpcServer, IpcServerHandle,
+    LocalAttachmentInfo, LocalUsbDeviceInfo,
+};
+pub use lease::{
+    AcquireLeaseOutcome, ConsumedSessionToken, FastPathOutcome, LeaseManagerConfig,
+    LeaseNotification, PortStickyLeaseManager, PresentUsbDevice, SlotLifecycleState,
+    TokenValidationError,
+};
+pub use runtime::{
+    create_and_start_tsnet_transport, create_tsnet_transport, devid_from_busid,
+    enumerated_to_present, ClientAttachHook, HostDeviceBackendFactory, HostHotplugBridge,
+    HostHotplugHandle, NusbDeviceBackendFactory, StickyAttachConfig, StickyAttachEvent,
+    StickyAttachHandle, StickyAttachSupervisor, UsbIpDataHandler,
+};
+
+/// Result alias for `tailcable-daemon` operations.
+pub type Result<T> = std::result::Result<T, DaemonError>;
+
+/// Errors returned by `tailcable-daemon` components.
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonError {
+    #[error("invalid daemon configuration: {0}")]
+    InvalidConfig(String),
+
+    #[error("control plane connection closed")]
+    ControlClosed,
+
+    #[error("local IPC connection closed")]
+    IpcClosed,
+
+    #[error("remote control error ({:?}): {}", .0.code, .0.message)]
+    RemoteControl(ControlError),
+
+    #[error("unexpected control plane response: {0}")]
+    UnexpectedResponse(String),
+
+    #[error("background task join error: {0}")]
+    TaskJoin(String),
+
+    #[error("USB/IP session error: {0}")]
+    UsbIp(String),
+
+    #[error("platform sys error: {0}")]
+    Sys(#[from] tailcable_sys::SysError),
+
+    #[error("mesh transport error: {0}")]
+    Net(#[from] tailcable_net::NetError),
+
+    #[error("protocol error: {0}")]
+    Proto(#[from] tailcable_proto::ProtoError),
+
+    #[error("toml deserialization error: {0}")]
+    TomlDe(#[from] toml::de::Error),
+
+    #[error("toml serialization error: {0}")]
+    TomlSer(#[from] toml::ser::Error),
+
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Optional platform & runtime adapters plugged into [`TailCableDaemon`].
+#[derive(Default)]
+struct RuntimeWiring {
+    registry: Option<Arc<DeviceRegistry>>,
+    hotplug: Option<Arc<HostHotplugBridge>>,
+    vhci: Option<Arc<dyn ClientVhciAdapter>>,
+    attach_hook: Option<Arc<dyn ClientAttachHook>>,
+}
+
+/// High-level TailCable daemon coordinating [`MeshTransport`], [`PortStickyLeaseManager`],
+/// Control Plane, Data Plane (`UsbIpDataHandler`), OS hotplug bridge, sticky re-attach
+/// supervisors, and local CLI IPC.
+pub struct TailCableDaemon {
+    config: TailCableConfig,
+    transport: Arc<dyn MeshTransport>,
+    leases: Arc<PortStickyLeaseManager>,
+    wiring: StdRwLock<RuntimeWiring>,
+    local_devices: Mutex<Vec<LocalUsbDeviceInfo>>,
+    attachments: Mutex<HashMap<String, StickyAttachHandle>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl TailCableDaemon {
+    /// Creates a new `TailCableDaemon` backed by `transport` and loads any saved share policies.
+    pub fn new(config: TailCableConfig, transport: Arc<dyn MeshTransport>) -> Result<Arc<Self>> {
+        config.validate()?;
+        let lease_cfg = LeaseManagerConfig {
+            data_port: config.data_port,
+            lease_timeout: Duration::from_millis(config.lease_timeout_ms),
+            heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms),
+            reenum_grace: Duration::from_millis(config.reenum_grace_ms),
+            session_token_ttl: Duration::from_millis(config.session_token_ttl_ms),
+        };
+        let leases = Arc::new(PortStickyLeaseManager::new(lease_cfg));
+        for saved in &config.saved_shares {
+            leases.share_slot(
+                saved.slot_id.clone(),
+                saved.share_mode.clone(),
+                saved.policy.clone(),
+                None,
+            );
+        }
+        let (shutdown_tx, _) = watch::channel(false);
+
+        Ok(Arc::new(Self {
+            config,
+            transport,
+            leases,
+            wiring: StdRwLock::new(RuntimeWiring::default()),
+            local_devices: Mutex::new(Vec::new()),
+            attachments: Mutex::new(HashMap::new()),
+            shutdown_tx,
+        }))
+    }
+
+    /// Configures live OS topology, `DeviceRegistry`, and `NusbDeviceBackendFactory`
+    /// (plus optional default `ClientVhciAdapter`).
+    pub fn enable_live_runtime(&self, enable_vhci: bool) {
+        let registry = Arc::new(DeviceRegistry::new());
+        let hotplug = HostHotplugBridge::live(Arc::clone(&self.leases), Arc::clone(&registry));
+        let vhci = if enable_vhci {
+            tailcable_sys::default_vhci_adapter()
+                .ok()
+                .map(Arc::<dyn ClientVhciAdapter>::from)
+        } else {
+            None
+        };
+
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.registry = Some(registry);
+        guard.hotplug = Some(hotplug);
+        guard.vhci = vhci;
+    }
+
+    /// Wires explicit topology, device registry, and USB backend factory (ideal for tests).
+    pub fn set_host_runtime(
+        &self,
+        topology: Arc<dyn TopologyProvider>,
+        registry: Arc<DeviceRegistry>,
+        backend_factory: Arc<dyn HostDeviceBackendFactory>,
+    ) -> Arc<HostHotplugBridge> {
+        let hotplug = HostHotplugBridge::new(
+            topology,
+            Arc::clone(&self.leases),
+            Arc::clone(&registry),
+            backend_factory,
+        );
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.registry = Some(registry);
+        guard.hotplug = Some(Arc::clone(&hotplug));
+        hotplug
+    }
+
+    /// Sets the client-side [`ClientVhciAdapter`] invoked by [`StickyAttachSupervisor`].
+    pub fn set_vhci_adapter(&self, vhci: Option<Arc<dyn ClientVhciAdapter>>) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.vhci = vhci;
+    }
+
+    /// Sets an injectable [`ClientAttachHook`] invoked on sticky attach/re-enumeration transitions.
+    pub fn set_attach_hook(&self, hook: Option<Arc<dyn ClientAttachHook>>) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.attach_hook = hook;
+    }
+
+    /// Returns the daemon's active configuration.
+    pub const fn config(&self) -> &TailCableConfig {
+        &self.config
+    }
+
+    /// Returns the shared [`PortStickyLeaseManager`].
+    pub fn leases(&self) -> &Arc<PortStickyLeaseManager> {
+        &self.leases
+    }
+
+    /// Returns the underlying [`MeshTransport`].
+    pub fn transport(&self) -> &Arc<dyn MeshTransport> {
+        &self.transport
+    }
+
+    /// Returns the configured [`DeviceRegistry`], if host runtime is wired.
+    pub fn device_registry(&self) -> Option<Arc<DeviceRegistry>> {
+        self.wiring
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .registry
+            .clone()
+    }
+
+    /// Returns the configured [`HostHotplugBridge`], if host runtime is wired.
+    pub fn hotplug_bridge(&self) -> Option<Arc<HostHotplugBridge>> {
+        self.wiring
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .hotplug
+            .clone()
+    }
+
+    /// Subscribes to daemon shutdown notifications (triggered by `IpcRequest::Shutdown`).
+    pub fn shutdown_signal(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Updates the fallback snapshot of locally enumerated physical USB devices reported by
+    /// `ListLocal` when no live [`TopologyProvider`] is wired.
+    pub async fn set_local_devices(&self, devices: Vec<LocalUsbDeviceInfo>) {
+        *self.local_devices.lock().await = devices;
+    }
+
+    /// Starts Control Plane (`:control_port`), Data Plane (`:data_port`), and local IPC servers
+    /// using an explicit [`DataSessionHandler`].
+    pub async fn start_services(
+        self: &Arc<Self>,
+        data_handler: Arc<dyn DataSessionHandler>,
+        ipc_endpoint: IpcEndpoint,
+    ) -> Result<RunningDaemonServices> {
+        let control = ControlServer::start(
+            Arc::clone(&self.transport),
+            Arc::clone(&self.leases),
+            self.config.control_port,
+            ControlServerConfig {
+                derp_warn_rtt_ms: self.config.derp_warn_rtt_ms,
+                ..ControlServerConfig::default()
+            },
+        )
+        .await?;
+
+        let data = DataPlaneServer::start(
+            Arc::clone(&self.transport),
+            Arc::clone(&self.leases),
+            data_handler,
+            self.config.data_port,
+            DEFAULT_DATA_HANDSHAKE_TIMEOUT,
+        )
+        .await?;
+
+        let ipc_handler: Arc<dyn IpcHandler> = Arc::clone(self) as Arc<dyn IpcHandler>;
+        let ipc = IpcServer::start(ipc_endpoint, ipc_handler).await?;
+
+        Ok(RunningDaemonServices {
+            control,
+            data,
+            ipc,
+            hotplug: None,
+        })
+    }
+
+    /// Starts full live daemon services: syncs initially attached shared devices, spawns the OS
+    /// USB hotplug watcher, serves USB/IP v1.1.1 over `:data_port` via [`UsbIpDataHandler`], and
+    /// serves Control Plane + local CLI IPC.
+    pub async fn start_live_services(
+        self: &Arc<Self>,
+        ipc_endpoint: IpcEndpoint,
+    ) -> Result<RunningDaemonServices> {
+        if self.device_registry().is_none() {
+            self.enable_live_runtime(false);
+        }
+
+        let registry = self
+            .device_registry()
+            .unwrap_or_else(|| Arc::new(DeviceRegistry::new()));
+        let data_handler = UsbIpDataHandler::new(registry);
+
+        let hotplug_handle = if let Some(bridge) = self.hotplug_bridge() {
+            let _ = bridge.sync_all_shared_slots().await;
+            Some(bridge.spawn_watcher()?)
+        } else {
+            None
+        };
+
+        let mut services = self.start_services(data_handler, ipc_endpoint).await?;
+        services.hotplug = hotplug_handle;
+        Ok(services)
+    }
+}
+
+/// Active server handles owned by a running [`TailCableDaemon`].
+pub struct RunningDaemonServices {
+    pub control: ControlServerHandle,
+    pub data: DataPlaneServerHandle,
+    pub ipc: IpcServerHandle,
+    pub hotplug: Option<HostHotplugHandle>,
+}
+
+impl RunningDaemonServices {
+    /// Gracefully stops hotplug watcher, IPC, Data Plane, and Control Plane listeners.
+    pub async fn shutdown(self) {
+        if let Some(hotplug) = self.hotplug {
+            hotplug.shutdown().await;
+        }
+        self.ipc.shutdown().await;
+        self.data.shutdown().await;
+        self.control.shutdown().await;
+    }
+}
+
+#[async_trait]
+impl IpcHandler for TailCableDaemon {
+    async fn handle(&self, request: IpcRequest) -> IpcResponse {
+        match request {
+            IpcRequest::Status => match self.transport.status().await {
+                Ok(mesh) => {
+                    let shared_slots = self.leases.list_shared_slots();
+                    let guard = self.attachments.lock().await;
+                    let mut attachments = Vec::with_capacity(guard.len());
+                    for handle in guard.values() {
+                        attachments.push(handle.info().await);
+                    }
+                    IpcResponse::Status {
+                        mesh: Box::new(mesh),
+                        shared_slots,
+                        attachments,
+                    }
+                }
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            IpcRequest::Peers => match self.transport.peers().await {
+                Ok(peers) => IpcResponse::Peers { peers },
+                Err(err) => IpcResponse::Error {
+                    message: err.to_string(),
+                },
+            },
+            IpcRequest::ListLocal => {
+                if let Some(hotplug) = self.hotplug_bridge() {
+                    match hotplug.list_local_devices() {
+                        Ok(devices) => IpcResponse::LocalDevices { devices },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    }
+                } else {
+                    let devices = self.local_devices.lock().await.clone();
+                    IpcResponse::LocalDevices { devices }
+                }
+            }
+            IpcRequest::Share {
+                slot_id,
+                share_mode,
+                policy,
+            } => {
+                let hotplug = self.hotplug_bridge();
+                let effective_mode = match &hotplug {
+                    Some(bridge) => bridge.enrich_share_mode(&slot_id, share_mode),
+                    None => share_mode,
+                };
+
+                let mut slot =
+                    self.leases
+                        .share_slot(slot_id.clone(), effective_mode, policy, None);
+
+                if let Some(bridge) = hotplug {
+                    match bridge.sync_slot_device(&slot_id).await {
+                        Ok(Some(_)) => {
+                            if let Some(updated) = self
+                                .leases
+                                .list_shared_slots()
+                                .into_iter()
+                                .find(|s| s.slot_id == slot_id)
+                            {
+                                slot = updated;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                slot_id = %slot_id,
+                                error = %err,
+                                "shared slot registered, but immediate device capture failed"
+                            );
+                        }
+                    }
+                }
+
+                IpcResponse::Shared {
+                    slot: Box::new(slot),
+                }
+            }
+            IpcRequest::Unshare { slot_id } => {
+                let current_busid = self
+                    .leases
+                    .list_shared_slots()
+                    .into_iter()
+                    .find(|s| s.slot_id == slot_id)
+                    .and_then(|s| s.busid);
+
+                if self
+                    .leases
+                    .unshare_slot(&slot_id, "host unshared slot via CLI")
+                    .is_some()
+                {
+                    if let (Some(busid), Some(bridge)) = (current_busid, self.hotplug_bridge()) {
+                        bridge.unregister_busid(&busid);
+                    }
+                    IpcResponse::Unshared { slot_id }
+                } else {
+                    IpcResponse::Error {
+                        message: format!("slot '{slot_id}' is not currently shared"),
+                    }
+                }
+            }
+            IpcRequest::RemoteList {
+                peer_addr,
+                control_port,
+            } => {
+                let port = control_port.unwrap_or(self.config.control_port);
+                match ControlClient::connect(self.transport.as_ref(), &peer_addr, port).await {
+                    Ok(client) => match client.list_shared_slots().await {
+                        Ok(slots) => IpcResponse::RemoteSlots { peer_addr, slots },
+                        Err(err) => IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::Attach {
+                peer_addr,
+                slot_id,
+                sticky,
+                control_port,
+            } => {
+                let attachment_id = format!("{peer_addr}/{slot_id}");
+                if self.attachments.lock().await.contains_key(&attachment_id) {
+                    return IpcResponse::Error {
+                        message: format!("attachment '{attachment_id}' is already active"),
+                    };
+                }
+
+                let (vhci, hook) = {
+                    let guard = self
+                        .wiring
+                        .read()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    (guard.vhci.clone(), guard.attach_hook.clone())
+                };
+
+                let cfg = StickyAttachConfig {
+                    peer_addr,
+                    control_port: control_port.unwrap_or(self.config.control_port),
+                    slot_id,
+                    sticky,
+                    prewarm_pool_size: self.config.prewarm_pool_size,
+                    derp_warn_rtt_ms: self.config.derp_warn_rtt_ms,
+                };
+
+                match StickyAttachSupervisor::start(Arc::clone(&self.transport), cfg, vhci, hook)
+                    .await
+                {
+                    Ok(handle) => {
+                        let info = handle.info().await;
+                        self.attachments
+                            .lock()
+                            .await
+                            .insert(handle.attachment_id().to_string(), handle);
+                        IpcResponse::Attached {
+                            attachment: Box::new(info),
+                        }
+                    }
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::Detach { attachment_id } => {
+                let removed = self.attachments.lock().await.remove(&attachment_id);
+                let Some(handle) = removed else {
+                    return IpcResponse::Error {
+                        message: format!("attachment '{attachment_id}' not found"),
+                    };
+                };
+                handle.shutdown().await;
+                IpcResponse::Detached { attachment_id }
+            }
+            IpcRequest::Shutdown => {
+                let _ = self.shutdown_tx.send(true);
+                IpcResponse::ShuttingDown
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,33 @@
+[package]
+name = "tailcable-sys"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Cross-platform OS USB topology, companion-port pairing, and VHCI driver adapters for TailCable"
+
+[dependencies]
+tailcable-proto = { path = "../tailcable-proto" }
+async-trait = "0.1"
+futures-lite = "2"
+nusb = { version = "0.2.11", features = ["tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tracing = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

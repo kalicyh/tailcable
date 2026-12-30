@@ -1,0 +1,31 @@
+# Rust / Cargo build outputs
+/target/
+**/target/
+**/*.rs.bk
+
+# Generated Go C-archive & static library artifacts
+*.a
+crates/tailcable-net-tsnet/go/*.h
+
+# Local runtime state, secrets, SSH keys, and VM images
+.tailcable/
+*.state/
+tailcable.toml
+id_ed25519
+id_ed25519.pub
+*.sock
+*.pid
+*.vsock
+vmlinux-*
+initramfs-*.cpio.gz
+*.img
+*.initramfs
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

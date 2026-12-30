@@ -1,0 +1,17 @@
+[package]
+name = "tailcable-usbip-proto"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust zero-copy USB/IP v1.1.1 big-endian wire protocol codec for TailCable"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+bitflags = "2"
+bytes = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+
+[dev-dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "io-util"] }

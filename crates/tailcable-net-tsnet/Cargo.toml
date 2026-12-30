@@ -1,0 +1,29 @@
+[package]
+name = "tailcable-net-tsnet"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["TailCable Contributors"]
+description = "Embedded Tailscale tsnet C-ABI bridge and MeshTransport implementation for TailCable"
+build = "build.rs"
+
+[features]
+default = ["tsnet-go"]
+# Builds and statically links the official Go `tailscale.com/tsnet` bridge via `go build -buildmode=c-archive`.
+tsnet-go = []
+# Documented placeholder feature for a future pure-Rust `tailscale-rs` MeshTransport swap.
+pure-rust-tsnet = []
+
+[dependencies]
+async-trait = "0.1"
+getrandom = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tailcable-net = { path = "../tailcable-net" }
+thiserror = "2.0"
+tokio = { version = "1.40", features = ["io-util", "net", "rt", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "io-util", "net", "time"] }

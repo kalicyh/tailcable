@@ -1,0 +1,504 @@
+//! Entrypoint for the `tailcable` single-binary CLI.
+
+mod cli;
+mod commands;
+mod output;
+
+use std::process::ExitCode;
+
+use clap::Parser;
+use tracing_subscriber::EnvFilter;
+
+use crate::cli::Cli;
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let parsed = Cli::parse();
+
+    let default_level = if parsed.verbose { "debug" } else { "warn" };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default_level));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+
+    match commands::execute(parsed).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+    use clap::Parser;
+    use tailcable_daemon::{
+        DataSessionContext, DataSessionHandler, IpcClient, IpcEndpoint, IpcRequest, IpcResponse,
+        LocalUsbDeviceInfo, TailCableConfig, TailCableDaemon,
+    };
+    use tailcable_net::{
+        LinkPath, LinkQuality, LocalMockTransport, MeshConfig, MeshNodeInfo, MeshTransport,
+        MockMeshHub,
+    };
+    use tailcable_proto::{
+        InferredDeviceMode, PhysicalSlotId, PortAddress, ShareMode, UsbDeviceSummary, UsbSpeed,
+    };
+
+    use crate::cli::{
+        parse_port_spec, parse_remote_target, parse_vid_pid, resolve_ipc_endpoint, Cli, Commands,
+        FastpathCommands, RemoteCommands, VmCommands, VmRuntimeArg,
+    };
+    use crate::commands::{
+        build_share_request, build_up_started_info, run_attach, run_detach, run_down, run_list,
+        run_peers, run_remote, run_share, run_status, run_unshare,
+    };
+
+    struct NoopDataHandler;
+
+    #[async_trait]
+    impl DataSessionHandler for NoopDataHandler {
+        async fn handle_session(
+            &self,
+            _stream: Box<dyn tailcable_net::AsyncMeshStream>,
+            _ctx: DataSessionContext,
+        ) -> tailcable_daemon::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parse_port_spec_supports_canonical_and_colon_formats() {
+        let a = parse_port_spec("1-2.3").unwrap();
+        assert_eq!(a.bus_id, "1");
+        assert_eq!(a.port_chain, vec![2, 3]);
+
+        let b = parse_port_spec("bus1:2.3").unwrap();
+        assert_eq!(b.bus_id, "1");
+        assert_eq!(b.port_chain, vec![2, 3]);
+
+        let c = parse_port_spec("01:1.4.2").unwrap();
+        assert_eq!(c.bus_id, "01");
+        assert_eq!(c.port_chain, vec![1, 4, 2]);
+
+        assert!(parse_port_spec("").is_err());
+        assert!(parse_port_spec("bus1:").is_err());
+        assert!(parse_port_spec("1-abc").is_err());
+    }
+
+    #[test]
+    fn parse_vid_pid_and_remote_target() {
+        assert_eq!(parse_vid_pid("18d1:4ee7").unwrap(), (0x18d1, 0x4ee7));
+        assert_eq!(parse_vid_pid("0x0483:0xdf11").unwrap(), (0x0483, 0xdf11));
+        assert!(parse_vid_pid("18d1").is_err());
+        assert!(parse_vid_pid("zzzz:1234").is_err());
+
+        assert_eq!(
+            parse_remote_target("lab-host-a/1-2.3").unwrap(),
+            ("lab-host-a".to_string(), "1-2.3".to_string())
+        );
+        assert!(parse_remote_target("lab-host-a").is_err());
+        assert!(parse_remote_target("/1-2.3").is_err());
+        assert!(parse_remote_target("lab-host-a/").is_err());
+    }
+
+    #[test]
+    fn resolve_ipc_endpoint_rejects_non_loopback_tcp() {
+        let cfg = TailCableConfig::default();
+        assert!(resolve_ipc_endpoint(Some("0.0.0.0:32419"), &cfg).is_err());
+        let ok = resolve_ipc_endpoint(Some("127.0.0.1:32419"), &cfg).unwrap();
+        assert_eq!(
+            ok,
+            IpcEndpoint::Tcp("127.0.0.1:32419".parse::<SocketAddr>().unwrap())
+        );
+    }
+
+    #[test]
+    fn up_started_info_json_reflects_needs_login_and_running_states() {
+        let cfg = TailCableConfig::default();
+        let endpoint = IpcEndpoint::Tcp("127.0.0.1:32419".parse::<SocketAddr>().unwrap());
+
+        let pending = MeshNodeInfo {
+            node_id: "node-1".to_string(),
+            hostname: "lab-host-a".to_string(),
+            tailnet_ips: Vec::new(),
+            dns_name: None,
+            auth_url: Some("https://login.tailscale.com/a/example".to_string()),
+            online: false,
+        };
+        let pending_json: serde_json::Value =
+            serde_json::to_value(build_up_started_info(&pending, &cfg, &endpoint)).unwrap();
+        assert_eq!(pending_json["status"], "needs_login");
+        assert_eq!(pending_json["online"], false);
+        assert_eq!(
+            pending_json["auth_url"],
+            "https://login.tailscale.com/a/example"
+        );
+
+        let running = MeshNodeInfo {
+            node_id: "node-1".to_string(),
+            hostname: "lab-host-a".to_string(),
+            tailnet_ips: vec!["100.64.0.10".parse().unwrap()],
+            dns_name: Some("lab-host-a.tail.ts.net".to_string()),
+            auth_url: None,
+            online: true,
+        };
+        let running_json: serde_json::Value =
+            serde_json::to_value(build_up_started_info(&running, &cfg, &endpoint)).unwrap();
+        assert_eq!(running_json["status"], "running");
+        assert_eq!(running_json["online"], true);
+        assert!(running_json.get("auth_url").is_none());
+    }
+
+    #[test]
+    fn clap_parses_all_subcommands_cleanly() {
+        let up = Cli::try_parse_from([
+            "tailcable",
+            "up",
+            "--hostname",
+            "lab-host-a",
+            "--control-url",
+            "https://hs.example.com",
+            "--auth-key",
+            "tskey-test",
+            "--ephemeral",
+            "--no-vhci",
+        ])
+        .unwrap();
+        match up.command {
+            Commands::Up(args) => {
+                assert_eq!(args.hostname.as_deref(), Some("lab-host-a"));
+                assert_eq!(args.control_url.as_deref(), Some("https://hs.example.com"));
+                assert_eq!(args.auth_key.as_deref(), Some("tskey-test"));
+                assert!(args.ephemeral);
+                assert!(args.no_vhci);
+            }
+            other => panic!("expected Up, got {other:?}"),
+        }
+
+        let share = Cli::try_parse_from([
+            "tailcable",
+            "share",
+            "--port",
+            "1-2.3",
+            "--allow",
+            "dev-macbook,win-flasher",
+            "--allow-tag",
+            "tag:flasher",
+        ])
+        .unwrap();
+        match share.command {
+            Commands::Share(args) => {
+                let req = build_share_request(&args).unwrap();
+                match req {
+                    IpcRequest::Share {
+                        slot_id,
+                        share_mode,
+                        policy,
+                    } => {
+                        assert_eq!(slot_id, "1-2.3");
+                        assert_eq!(
+                            share_mode,
+                            ShareMode::PortSticky(PhysicalSlotId::new("1", vec![2, 3]))
+                        );
+                        assert_eq!(policy.allow_peers, vec!["dev-macbook", "win-flasher"]);
+                        assert_eq!(policy.allow_tags, vec!["tag:flasher"]);
+                        assert!(policy.exclusive);
+                    }
+                    other => panic!("expected Share request, got {other:?}"),
+                }
+            }
+            other => panic!("expected Share, got {other:?}"),
+        }
+
+        let share_dev = Cli::try_parse_from([
+            "tailcable",
+            "share",
+            "--device",
+            "18d1:4ee7",
+            "--serial",
+            "ABC123",
+            "--non-exclusive",
+        ])
+        .unwrap();
+        match share_dev.command {
+            Commands::Share(args) => {
+                let req = build_share_request(&args).unwrap();
+                match req {
+                    IpcRequest::Share {
+                        share_mode, policy, ..
+                    } => {
+                        assert_eq!(
+                            share_mode,
+                            ShareMode::DeviceMatch {
+                                vid: 0x18d1,
+                                pid: 0x4ee7,
+                                serial: Some("ABC123".to_string()),
+                            }
+                        );
+                        assert!(!policy.exclusive);
+                    }
+                    other => panic!("expected Share, got {other:?}"),
+                }
+            }
+            other => panic!("expected Share, got {other:?}"),
+        }
+
+        let remote =
+            Cli::try_parse_from(["tailcable", "--json", "remote", "list", "lab-host-a"]).unwrap();
+        assert!(remote.json);
+        assert!(matches!(
+            remote.command,
+            Commands::Remote(r) if matches!(r.command, RemoteCommands::List { ref peer, .. } if peer == "lab-host-a")
+        ));
+
+        let attach =
+            Cli::try_parse_from(["tailcable", "attach", "lab-host-a/1-2.3", "--sticky"]).unwrap();
+        match attach.command {
+            Commands::Attach(a) => {
+                assert_eq!(a.target, "lab-host-a/1-2.3");
+                assert!(a.sticky_enabled());
+            }
+            other => panic!("expected Attach, got {other:?}"),
+        }
+
+        let vm = Cli::try_parse_from([
+            "tailcable",
+            "vm",
+            "--runtime",
+            "vfkit",
+            "up",
+            "--cpus",
+            "4",
+            "--memory",
+            "1024",
+        ])
+        .unwrap();
+        match vm.command {
+            Commands::Vm(v) => {
+                assert_eq!(v.runtime, Some(VmRuntimeArg::Vfkit));
+                assert!(matches!(
+                    v.command,
+                    VmCommands::Up {
+                        cpus: Some(4),
+                        memory: Some(1024)
+                    }
+                ));
+            }
+            other => panic!("expected Vm, got {other:?}"),
+        }
+
+        let exec = Cli::try_parse_from([
+            "tailcable",
+            "exec",
+            "--",
+            "fastboot",
+            "flash",
+            "boot",
+            "./boot.img",
+        ])
+        .unwrap();
+        match exec.command {
+            Commands::Exec(e) => {
+                assert_eq!(e.command, vec!["fastboot", "flash", "boot", "./boot.img"]);
+            }
+            other => panic!("expected Exec, got {other:?}"),
+        }
+
+        let fp_serial = Cli::try_parse_from([
+            "tailcable",
+            "fastpath",
+            "serial",
+            "--slot",
+            "01-1.2",
+            "--remote",
+            "127.0.0.1:4000",
+        ])
+        .unwrap();
+        assert!(matches!(
+            fp_serial.command,
+            Commands::Fastpath(f) if matches!(f.command, FastpathCommands::Serial { .. })
+        ));
+
+        let fp_adb = Cli::try_parse_from([
+            "tailcable",
+            "fastpath",
+            "adb",
+            "--listen",
+            "5555",
+            "--remote",
+            "127.0.0.1:5037",
+        ])
+        .unwrap();
+        assert!(matches!(
+            fp_adb.command,
+            Commands::Fastpath(f) if matches!(f.command, FastpathCommands::Adb { listen: 5555, .. })
+        ));
+
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "doctor"])
+                .unwrap()
+                .command,
+            Commands::Doctor
+        ));
+    }
+
+    #[tokio::test]
+    async fn e2e_cli_ipc_to_daemon_roundtrip_over_local_mock_mesh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hub = MockMeshHub::new();
+
+        // Host A daemon
+        let host_transport = Arc::new(LocalMockTransport::new(hub.clone()));
+        let host_info = host_transport
+            .start(MeshConfig::new("lab-host-a", tmp.path().join("host-a")))
+            .await
+            .unwrap();
+        let host_ip = host_info.tailnet_ips[0];
+        let host_cfg = TailCableConfig {
+            hostname: "lab-host-a".to_string(),
+            state_dir: tmp.path().join("host-a"),
+            ..TailCableConfig::default()
+        };
+        let host_daemon = TailCableDaemon::new(host_cfg, host_transport.clone()).unwrap();
+        let slot = PhysicalSlotId::with_companion_ports(
+            "2",
+            vec![3],
+            vec![PortAddress::new("1", vec![3])],
+        );
+        host_daemon
+            .set_local_devices(vec![LocalUsbDeviceInfo {
+                busid: "2-3".to_string(),
+                slot: slot.clone(),
+                device: UsbDeviceSummary {
+                    vid: 0x18d1,
+                    pid: 0x4ee7,
+                    manufacturer: Some("Google".to_string()),
+                    product: Some("Pixel".to_string()),
+                    serial: Some("PX01".to_string()),
+                    speed: UsbSpeed::Super,
+                    device_class: 0,
+                    device_subclass: 0,
+                    device_protocol: 0,
+                    interfaces: Vec::new(),
+                    inferred_mode: InferredDeviceMode::Adb,
+                },
+                shared: false,
+            }])
+            .await;
+
+        let host_ipc_endpoint = IpcEndpoint::from_path(tmp.path().join("host-a.sock"));
+        let host_services = host_daemon
+            .start_services(Arc::new(NoopDataHandler), host_ipc_endpoint.clone())
+            .await
+            .unwrap();
+        let host_ipc = host_services.ipc.endpoint().clone();
+
+        // Client B daemon (configured with a DERP link to Host A to verify pre-flash warning!)
+        hub.set_link_quality(
+            host_ip,
+            LinkQuality {
+                path: LinkPath::DerpRelay {
+                    region: "tok".to_string(),
+                },
+                rtt_ms: 82.0,
+            },
+        );
+        let client_transport = Arc::new(LocalMockTransport::new(hub.clone()));
+        client_transport
+            .start(MeshConfig::new("dev-macbook", tmp.path().join("client-b")))
+            .await
+            .unwrap();
+        let client_cfg = TailCableConfig {
+            hostname: "dev-macbook".to_string(),
+            state_dir: tmp.path().join("client-b"),
+            ..TailCableConfig::default()
+        };
+        let client_daemon = TailCableDaemon::new(client_cfg, client_transport.clone()).unwrap();
+        let client_ipc_endpoint = IpcEndpoint::from_path(tmp.path().join("client-b.sock"));
+        let client_services = client_daemon
+            .start_services(Arc::new(NoopDataHandler), client_ipc_endpoint.clone())
+            .await
+            .unwrap();
+        let client_ipc = client_services.ipc.endpoint().clone();
+
+        // 1. CLI `list` and `share --port 2-3 --allow dev-macbook` on Host A
+        run_list(&host_ipc, true).await.unwrap();
+        // Also verify `list` falls back cleanly when daemon IPC socket doesn't exist!
+        let missing_ipc = IpcEndpoint::from_path(tmp.path().join("nonexistent.sock"));
+        run_list(&missing_ipc, true).await.unwrap();
+
+        let share_cli = Cli::try_parse_from([
+            "tailcable",
+            "share",
+            "--port",
+            "2-3",
+            "--allow",
+            "dev-macbook",
+        ])
+        .unwrap();
+        if let Commands::Share(args) = share_cli.command {
+            run_share(&host_ipc, args, true).await.unwrap();
+        }
+
+        // 2. CLI `status` and `peers` on Client B
+        run_status(&client_ipc, true).await.unwrap();
+        run_peers(&client_ipc, true).await.unwrap();
+
+        // 3. CLI `remote list lab-host-a` on Client B
+        let remote_cli =
+            Cli::try_parse_from(["tailcable", "remote", "list", "lab-host-a"]).unwrap();
+        if let Commands::Remote(args) = remote_cli.command {
+            run_remote(&client_ipc, args, true).await.unwrap();
+        }
+
+        // 4. CLI `attach lab-host-a/2-3 --sticky` on Client B
+        let attach_cli =
+            Cli::try_parse_from(["tailcable", "attach", "lab-host-a/2-3", "--sticky"]).unwrap();
+        if let Commands::Attach(args) = attach_cli.command {
+            run_attach(&client_ipc, args, true).await.unwrap();
+        }
+
+        // Verify attachment is visible in daemon status via IPC
+        let status_resp = IpcClient::call(&client_ipc, IpcRequest::Status)
+            .await
+            .unwrap();
+        match status_resp {
+            IpcResponse::Status { attachments, .. } => {
+                assert_eq!(attachments.len(), 1);
+                assert_eq!(attachments[0].attachment_id, "lab-host-a/2-3");
+                assert!(attachments[0].sticky);
+            }
+            other => panic!("expected Status response, got {other:?}"),
+        }
+
+        // 5. CLI `detach lab-host-a/2-3` on Client B & `unshare 2-3` on Host A
+        let detach_cli = Cli::try_parse_from(["tailcable", "detach", "lab-host-a/2-3"]).unwrap();
+        if let Commands::Detach(args) = detach_cli.command {
+            run_detach(&client_ipc, args, true).await.unwrap();
+        }
+        let unshare_cli = Cli::try_parse_from(["tailcable", "unshare", "2-3"]).unwrap();
+        if let Commands::Unshare(args) = unshare_cli.command {
+            run_unshare(&host_ipc, args, true).await.unwrap();
+        }
+
+        // 6. CLI `down` triggers graceful daemon shutdown signal via IPC
+        let mut shutdown_rx = client_daemon.shutdown_signal();
+        assert!(!*shutdown_rx.borrow());
+        run_down(&client_ipc, true).await.unwrap();
+        shutdown_rx.changed().await.unwrap();
+        assert!(*shutdown_rx.borrow());
+
+        client_services.shutdown().await;
+        host_services.shutdown().await;
+        client_transport.shutdown().await.unwrap();
+        host_transport.shutdown().await.unwrap();
+    }
+}
