@@ -4,6 +4,8 @@
  * `tailcable-proto`, and `tailcable-sys`).
  */
 
+export type Locale = "zh-CN" | "en-US";
+
 export type UsbSpeed =
   | "unknown"
   | "low"
@@ -129,7 +131,7 @@ export interface MeshPeer {
   online: boolean;
   link_path?: LinkPath | null;
   tags?: string[];
-  /** Optional measured RTT in ms (populated when telemetry/demo provides it). */
+  /** Optional measured RTT in ms (populated when telemetry provides it). */
   rtt_ms?: number | null;
 }
 
@@ -174,7 +176,10 @@ export interface NodeStartConfig {
   authKey: string;
   ephemeral: boolean;
   noVhci: boolean;
+  controlPort: string;
+  dataPort: string;
   cliPath: string;
+  ipcEndpoint: string;
 }
 
 export interface SharePortRequest {
@@ -191,6 +196,6 @@ export interface AttachSlotRequest {
   sticky: boolean;
 }
 
-export type NavTab = "overview" | "local" | "remote" | "doctor";
+export type NavTab = "topology" | "local" | "remote" | "doctor" | "settings";
 export type ThemePreference = "system" | "light" | "dark";
 export type BadgeTone = "neutral" | "success" | "warning" | "danger" | "info";

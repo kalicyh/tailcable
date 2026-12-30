@@ -3,13 +3,11 @@ import {
   Clipboard,
   computed,
   openUrl,
-  platform,
   setColorScheme,
   signal,
   Storage,
 } from "nsh";
-import { createDemoDataset, type DemoDataset } from "./demoData";
-import { formatSlotId } from "./format";
+import { translate, type I18nKey } from "./i18n";
 import {
   ProcessTailCableBridge,
   type DaemonProcessHandle,
@@ -20,6 +18,7 @@ import type {
   DoctorReport,
   LocalAttachmentInfo,
   LocalUsbDeviceInfo,
+  Locale,
   MeshPeer,
   MeshStatus,
   NavTab,
@@ -29,8 +28,22 @@ import type {
   ThemePreference,
 } from "./types";
 
-const STORAGE_CONFIG_KEY = "tailcable.ui.config.v1";
+const STORAGE_CONFIG_KEY = "tailcable.ui.config.v2";
 const STORAGE_THEME_KEY = "tailcable.ui.theme.v1";
+const STORAGE_LOCALE_KEY = "tailcable.ui.locale.v1";
+
+export const DEFAULT_NODE_CONFIG: NodeStartConfig = {
+  hostname: "",
+  controlMode: "tailscale",
+  controlUrl: "",
+  authKey: "",
+  ephemeral: false,
+  noVhci: false,
+  controlPort: "32410",
+  dataPort: "32400",
+  cliPath: "",
+  ipcEndpoint: "",
+};
 
 export interface ToastNotice {
   id: number;
@@ -49,7 +62,6 @@ export type NodeDisplayState = "online" | "needs_login" | "starting" | "offline"
 
 export interface CreateStoreOptions {
   bridge?: TailCableBridge;
-  initialDemoMode?: boolean;
   autoRefresh?: boolean;
   pollIntervalMs?: number;
 }
@@ -57,23 +69,16 @@ export interface CreateStoreOptions {
 export function createAppStore(options: CreateStoreOptions = {}) {
   const bridge = options.bridge ?? new ProcessTailCableBridge();
 
-  // Navigation & preferences
-  const activeTab = signal<NavTab>("overview");
+  // Navigation & user preferences (default Chinese zh-CN, Topology home)
+  const activeTab = signal<NavTab>("topology");
+  const locale = signal<Locale>("zh-CN");
   const themePref = signal<ThemePreference>("system");
-  const demoMode = signal<boolean>(options.initialDemoMode ?? false);
 
   // Node configuration (persisted except authKey)
-  const config = signal<NodeStartConfig>({
-    hostname: "",
-    controlMode: "tailscale",
-    controlUrl: "",
-    authKey: "",
-    ephemeral: false,
-    noVhci: false,
-    cliPath: "",
-  });
+  const config = signal<NodeStartConfig>({ ...DEFAULT_NODE_CONFIG });
+  const configChangedWhileRunning = signal<boolean>(false);
 
-  // Live / Demo state signals
+  // Live backend state signals
   const meshStatus = signal<MeshStatus | null>(null);
   const localDevices = signal<LocalUsbDeviceInfo[]>([]);
   const sharedSlots = signal<SharedSlotInfo[]>([]);
@@ -97,11 +102,14 @@ export function createAppStore(options: CreateStoreOptions = {}) {
   const logs = signal<LogEntry[]>([]);
 
   let daemonHandle: DaemonProcessHandle | null = null;
-  let demoData: DemoDataset = createDemoDataset(platform.os);
   let nextLogId = 1;
   let nextToastId = 1;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  function t(key: I18nKey, params?: Record<string, string | number>): string {
+    return translate(locale(), key, params);
+  }
 
   // Derived reactive views
   const authUrl = computed<string | null>(() => {
@@ -189,21 +197,38 @@ export function createAppStore(options: CreateStoreOptions = {}) {
     }, 4000);
   }
 
+  function persistConfig(next: NodeStartConfig) {
+    const persistable = {
+      hostname: next.hostname,
+      controlMode: next.controlMode,
+      controlUrl: next.controlUrl,
+      ephemeral: next.ephemeral,
+      noVhci: next.noVhci,
+      controlPort: next.controlPort,
+      dataPort: next.dataPort,
+      cliPath: next.cliPath,
+      ipcEndpoint: next.ipcEndpoint,
+    };
+    void Storage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(persistable)).catch(() => {});
+  }
+
   function updateConfig(patch: Partial<NodeStartConfig>) {
     config.update((prev) => {
       const next = { ...prev, ...patch };
       bridge.setCustomBinaryPath(next.cliPath);
-      const persistable = {
-        hostname: next.hostname,
-        controlMode: next.controlMode,
-        controlUrl: next.controlUrl,
-        ephemeral: next.ephemeral,
-        noVhci: next.noVhci,
-        cliPath: next.cliPath,
-      };
-      void Storage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(persistable)).catch(() => {});
+      bridge.setIpcEndpoint(next.ipcEndpoint);
+      persistConfig(next);
       return next;
     });
+    const st = nodeState();
+    if (st === "online" || st === "needs_login" || st === "starting") {
+      configChangedWhileRunning.set(true);
+    }
+  }
+
+  function setLocalePreference(next: Locale) {
+    locale.set(next);
+    void Storage.setItem(STORAGE_LOCALE_KEY, next).catch(() => {});
   }
 
   function setThemePreference(pref: ThemePreference) {
@@ -212,39 +237,32 @@ export function createAppStore(options: CreateStoreOptions = {}) {
     void Storage.setItem(STORAGE_THEME_KEY, pref).catch(() => {});
   }
 
-  function loadDemoIntoSignals() {
+  function resetPreferences() {
     batch(() => {
-      meshStatus.set(demoData.mesh);
-      localDevices.set([...demoData.localDevices]);
-      sharedSlots.set([...demoData.sharedSlots]);
-      attachments.set([...demoData.attachments]);
-      peers.set([...demoData.mesh.peers]);
-      doctorReports.set([...demoData.doctorReports]);
-      pendingAuthUrl.set(null);
-      lastError.set(null);
-      lastUpdated.set(Date.now());
-      const currentSelected = selectedPeer();
-      const firstOnline = demoData.mesh.peers.find((p) => p.online)?.hostname ?? null;
-      const targetPeer =
-        currentSelected && demoData.mesh.peers.some((p) => p.hostname === currentSelected)
-          ? currentSelected
-          : firstOnline;
-      selectedPeer.set(targetPeer);
-      remoteSlots.set(targetPeer ? [...(demoData.remoteSlotsByPeer[targetPeer] ?? [])] : []);
-      remoteError.set(null);
+      config.set({ ...DEFAULT_NODE_CONFIG });
+      bridge.setCustomBinaryPath("");
+      bridge.setIpcEndpoint("");
+      persistConfig(DEFAULT_NODE_CONFIG);
+      setThemePreference("system");
+      setLocalePreference("zh-CN");
+      if (nodeState() === "online" || nodeState() === "needs_login" || nodeState() === "starting") {
+        configChangedWhileRunning.set(true);
+      }
     });
+    showToast("info", t("toast.configReset"));
   }
 
   async function selectPeer(hostname: string) {
     selectedPeer.set(hostname);
     remoteError.set(null);
 
-    if (demoMode()) {
-      remoteSlots.set([...(demoData.remoteSlotsByPeer[hostname] ?? [])]);
+    if (nodeState() !== "online") {
+      remoteSlots.set([]);
       return;
     }
 
-    if (nodeState() !== "online") {
+    const peerObj = peers().find((p) => p.hostname === hostname);
+    if (peerObj && !peerObj.online) {
       remoteSlots.set([]);
       return;
     }
@@ -266,11 +284,6 @@ export function createAppStore(options: CreateStoreOptions = {}) {
   }
 
   async function runDoctor() {
-    if (demoMode()) {
-      doctorReports.set([...demoData.doctorReports]);
-      showToast("info", "Refreshed sample environment checks.");
-      return;
-    }
     try {
       const reports = await bridge.doctor();
       doctorReports.set(reports);
@@ -282,11 +295,6 @@ export function createAppStore(options: CreateStoreOptions = {}) {
   }
 
   async function refreshAll(includeDoctor = false) {
-    if (demoMode()) {
-      loadDemoIntoSignals();
-      return;
-    }
-
     refreshing.set(true);
     try {
       const [statusRes, listRes, doctorRes] = await Promise.allSettled([
@@ -352,7 +360,11 @@ export function createAppStore(options: CreateStoreOptions = {}) {
           sel && currentPeers.some((p) => p.hostname === sel)
             ? sel
             : currentPeers.find((p) => p.online)?.hostname ?? currentPeers[0].hostname;
-        if (nextPeer !== sel || (activeTab() === "remote" && remoteSlots().length === 0)) {
+        const tab = activeTab();
+        if (
+          nextPeer !== sel ||
+          ((tab === "topology" || tab === "remote") && remoteSlots().length === 0)
+        ) {
           await selectPeer(nextPeer);
         }
       } else {
@@ -365,25 +377,11 @@ export function createAppStore(options: CreateStoreOptions = {}) {
   }
 
   async function startNode() {
-    if (demoMode()) {
-      demoData.mesh = {
-        ...demoData.mesh,
-        running: true,
-        backend_state: "Running",
-        self_node: demoData.mesh.self_node
-          ? { ...demoData.mesh.self_node, online: true }
-          : null,
-      };
-      loadDemoIntoSignals();
-      pushLog("Demo TailCable node started (workstation-local · 100.64.10.4)", "ui");
-      showToast("success", "TailCable node is online (Preview Mode).");
-      return;
-    }
-
     busyAction.set("start");
     daemonStarting.set(true);
     pendingAuthUrl.set(null);
     lastError.set(null);
+    configChangedWhileRunning.set(false);
     const cfg = config();
     pushLog(
       `Launching tailcable up (${cfg.controlMode === "headscale" && cfg.controlUrl ? cfg.controlUrl : "Tailscale"})...`,
@@ -397,7 +395,7 @@ export function createAppStore(options: CreateStoreOptions = {}) {
           if (info.auth_url) {
             pendingAuthUrl.set(info.auth_url);
             daemonStarting.set(false);
-            showToast("info", "Interactive login required — click Open Login URL.");
+            showToast("info", t("toast.loginRequired"));
           }
           if (info.online || info.status === "running") {
             daemonStarting.set(false);
@@ -415,7 +413,7 @@ export function createAppStore(options: CreateStoreOptions = {}) {
         },
       });
       resolvedBinary.set(bridge.getResolvedBinary());
-      showToast("info", `Daemon started (PID ${daemonHandle.pid}). Connecting to Tailnet...`);
+      showToast("info", t("toast.daemonStarted", { pid: daemonHandle.pid }));
       setTimeout(() => {
         void refreshAll(false);
       }, 1200);
@@ -431,21 +429,6 @@ export function createAppStore(options: CreateStoreOptions = {}) {
   }
 
   async function stopNode() {
-    if (demoMode()) {
-      demoData.mesh = {
-        ...demoData.mesh,
-        running: false,
-        backend_state: "Stopped",
-        self_node: demoData.mesh.self_node
-          ? { ...demoData.mesh.self_node, online: false }
-          : null,
-      };
-      loadDemoIntoSignals();
-      pushLog("Demo TailCable node stopped.", "ui");
-      showToast("info", "TailCable node stopped (Preview Mode).");
-      return;
-    }
-
     busyAction.set("stop");
     try {
       await bridge.down();
@@ -456,13 +439,16 @@ export function createAppStore(options: CreateStoreOptions = {}) {
       batch(() => {
         daemonStarting.set(false);
         pendingAuthUrl.set(null);
+        configChangedWhileRunning.set(false);
         meshStatus.set(null);
         sharedSlots.set([]);
         attachments.set([]);
         peers.set([]);
+        selectedPeer.set(null);
+        remoteSlots.set([]);
       });
       pushLog("TailCable daemon stopped cleanly.", "ui");
-      showToast("info", "TailCable node stopped.");
+      showToast("info", t("toast.daemonStopped"));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       lastError.set(msg);
@@ -472,45 +458,34 @@ export function createAppStore(options: CreateStoreOptions = {}) {
     }
   }
 
+  async function restartNode() {
+    showToast("info", t("toast.daemonRestarted"));
+    await stopNode();
+    await startNode();
+  }
+
   async function shareLocalDevice(req: SharePortRequest): Promise<boolean> {
-    if (demoMode()) {
-      const dev = demoData.localDevices.find((d) => formatSlotId(d.slot) === req.port);
-      if (!dev) return false;
-      dev.shared = true;
-      const slotId = req.slotId?.trim() || req.port;
-      const nextSlot: SharedSlotInfo = {
-        slot_id: slotId,
-        share_mode: {
-          mode: "port_sticky",
-          bus_id: dev.slot.bus_id,
-          port_chain: [...dev.slot.port_chain],
-          companion_ports: [...(dev.slot.companion_ports ?? [])],
-        },
-        policy: {
-          allow_peers: req.allowPeers,
-          allow_tags: req.allowTags,
-          exclusive: req.exclusive,
-        },
-        state: "available",
-        busid: dev.busid,
-        current_device: dev.device,
-        active_lease_holder: null,
-      };
-      demoData.sharedSlots = [
-        ...demoData.sharedSlots.filter((s) => s.slot_id !== slotId),
-        nextSlot,
-      ];
-      loadDemoIntoSignals();
-      pushLog(`Shared physical port ${req.port} (slot=${slotId}) in Preview Mode`, "ui");
-      showToast("success", `Port ${req.port} is now shared (Port-Sticky).`);
-      return true;
+    if (nodeState() !== "online") {
+      showToast("warning", t("toast.needOnlineToShare"));
+      return false;
     }
 
     busyAction.set(`share:${req.port}`);
     try {
       const shared = await bridge.sharePort(req);
-      pushLog(`Shared physical port ${req.port} -> slot ${shared.slot_id}`, "ui");
-      showToast("success", `Port ${shared.slot_id} shared (Port-Sticky).`);
+      pushLog(
+        `Shared physical port ${req.port} -> slot ${shared.slot_id}` +
+          (req.allowPeers.length > 0 ? ` (allow=${req.allowPeers.join(",")})` : ""),
+        "ui",
+      );
+      if (req.allowPeers.length === 1) {
+        showToast(
+          "success",
+          t("toast.sharedPortToPeer", { slot: shared.slot_id, peer: req.allowPeers[0] }),
+        );
+      } else {
+        showToast("success", t("toast.sharedPort", { slot: shared.slot_id }));
+      }
       await refreshAll(false);
       return true;
     } catch (err) {
@@ -522,25 +497,33 @@ export function createAppStore(options: CreateStoreOptions = {}) {
     }
   }
 
-  async function unshareSlot(slotId: string) {
-    if (demoMode()) {
-      demoData.sharedSlots = demoData.sharedSlots.filter((s) => s.slot_id !== slotId);
-      for (const dev of demoData.localDevices) {
-        if (formatSlotId(dev.slot) === slotId || dev.busid === slotId) {
-          dev.shared = false;
-        }
-      }
-      loadDemoIntoSignals();
-      pushLog(`Stopped sharing slot ${slotId} in Preview Mode`, "ui");
-      showToast("info", `Stopped sharing slot ${slotId}.`);
-      return;
+  async function shareLocalToPeer(slotId: string, peer: MeshPeer | null): Promise<boolean> {
+    if (nodeState() !== "online") {
+      showToast("warning", t("toast.needOnlineToShare"));
+      return false;
     }
+    if (!peer) {
+      showToast("warning", t("toast.needPeerToShare"));
+      return false;
+    }
+    if (!peer.online) {
+      showToast("warning", t("toast.peerOffline", { peer: peer.hostname }));
+      return false;
+    }
+    return shareLocalDevice({
+      port: slotId,
+      allowPeers: [peer.hostname],
+      allowTags: [],
+      exclusive: true,
+    });
+  }
 
+  async function unshareSlot(slotId: string) {
     busyAction.set(`unshare:${slotId}`);
     try {
       await bridge.unshare(slotId);
       pushLog(`Unshared slot ${slotId}`, "ui");
-      showToast("info", `Stopped sharing slot ${slotId}.`);
+      showToast("info", t("toast.unsharedSlot", { slot: slotId }));
       await refreshAll(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -552,51 +535,14 @@ export function createAppStore(options: CreateStoreOptions = {}) {
 
   async function attachRemoteSlot(req: AttachSlotRequest) {
     const id = `${req.peer}/${req.slotId}`;
-    if (demoMode()) {
-      const peerObj = demoData.mesh.peers.find((p) => p.hostname === req.peer);
-      const isDerp = Boolean(peerObj?.link_path && "derp_relay" in peerObj.link_path);
-      const derpRegion =
-        peerObj?.link_path && "derp_relay" in peerObj.link_path
-          ? peerObj.link_path.derp_relay.region
-          : "relay";
-      const nextAtt: LocalAttachmentInfo = {
-        attachment_id: id,
-        peer_addr: req.peer,
-        slot_id: req.slotId,
-        lease_id: `lease-${Math.random().toString(16).slice(2, 9)}`,
-        sticky: req.sticky,
-        busid: req.slotId,
-        local_bridge_addr: `127.0.0.1:${49220 + demoData.attachments.length}`,
-        state: "attached",
-        link_warning: isDerp
-          ? `Peer ${req.peer} is routed via DERP relay (region: ${derpRegion}). Flashing via relay may stall.`
-          : null,
-      };
-      demoData.attachments = [
-        ...demoData.attachments.filter((a) => a.attachment_id !== id),
-        nextAtt,
-      ];
-      const list = demoData.remoteSlotsByPeer[req.peer] ?? [];
-      for (const s of list) {
-        if (s.slot_id === req.slotId) {
-          s.state = "attached";
-          s.active_lease_holder = "workstation-local";
-        }
-      }
-      loadDemoIntoSignals();
-      pushLog(`Attached remote slot ${id} (sticky=${req.sticky}) in Preview Mode`, "ui");
-      showToast("success", `Attached ${id}${req.sticky ? " (Auto-Reattach)" : ""}.`);
-      return;
-    }
-
     busyAction.set(`attach:${id}`);
     try {
       const att = await bridge.attach(req);
       pushLog(`Attached remote slot ${att.attachment_id} (lease=${att.lease_id})`, "ui");
       if (att.link_warning) {
-        showToast("warning", `Attached ${att.attachment_id} — DERP relay warning active.`);
+        showToast("warning", t("toast.attachedSlotDerp", { target: att.attachment_id }));
       } else {
-        showToast("success", `Attached ${att.attachment_id} (Port-Sticky).`);
+        showToast("success", t("toast.attachedSlot", { target: att.attachment_id }));
       }
       await refreshAll(false);
       if (selectedPeer()) {
@@ -611,29 +557,11 @@ export function createAppStore(options: CreateStoreOptions = {}) {
   }
 
   async function detachAttachment(attachmentId: string) {
-    if (demoMode()) {
-      const found = demoData.attachments.find((a) => a.attachment_id === attachmentId);
-      demoData.attachments = demoData.attachments.filter((a) => a.attachment_id !== attachmentId);
-      if (found) {
-        const list = demoData.remoteSlotsByPeer[found.peer_addr] ?? [];
-        for (const s of list) {
-          if (s.slot_id === found.slot_id) {
-            s.state = "available";
-            s.active_lease_holder = null;
-          }
-        }
-      }
-      loadDemoIntoSignals();
-      pushLog(`Detached ${attachmentId} in Preview Mode`, "ui");
-      showToast("info", `Detached ${attachmentId}.`);
-      return;
-    }
-
     busyAction.set(`detach:${attachmentId}`);
     try {
       await bridge.detach(attachmentId);
       pushLog(`Detached ${attachmentId}`, "ui");
-      showToast("info", `Detached ${attachmentId}.`);
+      showToast("info", t("toast.detachedSlot", { target: attachmentId }));
       await refreshAll(false);
       if (selectedPeer()) {
         await selectPeer(selectedPeer()!);
@@ -646,63 +574,63 @@ export function createAppStore(options: CreateStoreOptions = {}) {
     }
   }
 
-  function setDemoMode(enabled: boolean) {
-    demoMode.set(enabled);
-    if (enabled) {
-      demoData = createDemoDataset(platform.os);
-      loadDemoIntoSignals();
-      pushLog("Switched to Interactive Preview Mode (sample topology & Tailnet peers).", "ui");
-    } else {
-      pushLog("Switched to Live Daemon Mode.", "ui");
-      void refreshAll(true);
-    }
-  }
-
-  async function copyText(text: string, label = "Copied to clipboard") {
+  async function copyText(text: string, label?: string) {
     try {
       await Clipboard.writeText(text);
-      showToast("success", label);
+      showToast("success", label ?? t("toast.copied"));
     } catch {
-      showToast("warning", "Could not access system clipboard.");
+      showToast("warning", t("toast.clipboardFail"));
     }
   }
 
   async function openLoginUrl(url: string) {
     const trimmed = url.trim();
     if (!/^https?:\/\//i.test(trimmed)) {
-      showToast("warning", "Refused to open non-HTTP(S) login URL.");
+      showToast("warning", t("toast.loginUrlBlocked"));
       return;
     }
     try {
       const res = await openUrl(trimmed);
       if (!res.opened) {
-        await copyText(trimmed, "Browser did not open — login URL copied to clipboard.");
+        await copyText(trimmed, t("toast.loginUrlOpenedFallback"));
       }
     } catch {
-      await copyText(trimmed, "Login URL copied to clipboard.");
+      await copyText(trimmed, t("toast.copiedLoginUrl"));
     }
   }
 
   async function init() {
     try {
-      const [rawCfg, rawTheme] = await Promise.all([
+      const [rawCfg, rawTheme, rawLocale] = await Promise.all([
         Storage.getItem(STORAGE_CONFIG_KEY),
         Storage.getItem(STORAGE_THEME_KEY),
+        Storage.getItem(STORAGE_LOCALE_KEY),
       ]);
       if (rawCfg) {
         const parsed = JSON.parse(rawCfg) as Partial<NodeStartConfig>;
         config.update((prev) => {
-          const next = {
+          const next: NodeStartConfig = {
             ...prev,
             hostname: typeof parsed.hostname === "string" ? parsed.hostname : prev.hostname,
             controlMode:
-              parsed.controlMode === "headscale" ? ("headscale" as const) : ("tailscale" as const),
+              parsed.controlMode === "headscale" ? "headscale" : "tailscale",
             controlUrl: typeof parsed.controlUrl === "string" ? parsed.controlUrl : prev.controlUrl,
             ephemeral: Boolean(parsed.ephemeral),
             noVhci: Boolean(parsed.noVhci),
+            controlPort:
+              typeof parsed.controlPort === "string" && parsed.controlPort.trim()
+                ? parsed.controlPort
+                : prev.controlPort,
+            dataPort:
+              typeof parsed.dataPort === "string" && parsed.dataPort.trim()
+                ? parsed.dataPort
+                : prev.dataPort,
             cliPath: typeof parsed.cliPath === "string" ? parsed.cliPath : prev.cliPath,
+            ipcEndpoint:
+              typeof parsed.ipcEndpoint === "string" ? parsed.ipcEndpoint : prev.ipcEndpoint,
           };
           bridge.setCustomBinaryPath(next.cliPath);
+          bridge.setIpcEndpoint(next.ipcEndpoint);
           return next;
         });
       }
@@ -710,20 +638,21 @@ export function createAppStore(options: CreateStoreOptions = {}) {
         themePref.set(rawTheme);
         setColorScheme(rawTheme);
       }
+      if (rawLocale === "zh-CN" || rawLocale === "en-US") {
+        locale.set(rawLocale);
+      }
     } catch {
       // Ignore storage read issues in ephemeral/headless environments.
     }
 
-    if (demoMode()) {
-      loadDemoIntoSignals();
-    } else if (options.autoRefresh !== false) {
+    if (options.autoRefresh !== false) {
       await refreshAll(true);
     }
 
     const pollMs = options.pollIntervalMs ?? 5_000;
     if (pollMs > 0 && options.autoRefresh !== false) {
       pollTimer = setInterval(() => {
-        if (!demoMode() && !refreshing()) {
+        if (!refreshing()) {
           void refreshAll(false);
         }
       }, pollMs);
@@ -748,9 +677,10 @@ export function createAppStore(options: CreateStoreOptions = {}) {
   return {
     // Signals
     activeTab,
+    locale,
     themePref,
-    demoMode,
     config,
+    configChangedWhileRunning,
     meshStatus,
     localDevices,
     sharedSlots,
@@ -774,17 +704,22 @@ export function createAppStore(options: CreateStoreOptions = {}) {
     lastUpdated,
     toast,
     logs,
+    // Translator
+    t,
     // Actions
     init,
     dispose,
     updateConfig,
+    setLocalePreference,
     setThemePreference,
-    setDemoMode,
+    resetPreferences,
     refreshAll,
     runDoctor,
     startNode,
     stopNode,
+    restartNode,
     shareLocalDevice,
+    shareLocalToPeer,
     unshareSlot,
     selectPeer,
     attachRemoteSlot,

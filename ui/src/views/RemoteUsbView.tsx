@@ -9,7 +9,7 @@ import {
   getSlotStateMeta,
 } from "../lib/format";
 import type { AppStore } from "../lib/store";
-import type { LocalAttachmentInfo, MeshPeer, SharedSlotInfo } from "../lib/types";
+import type { LocalAttachmentInfo, MeshPeer } from "../lib/types";
 import { Badge } from "../ui/Badge";
 import { Banner } from "../ui/Banner";
 import { ActionButton } from "../ui/Button";
@@ -19,13 +19,15 @@ import { Icon } from "../ui/Icon";
 import { SwitchControl } from "../ui/SwitchControl";
 
 function PeerListItem(props: {
+  store: AppStore;
   peer: MeshPeer;
   selected: boolean;
   attachedCount: number;
   onSelect: () => void;
 }) {
-  const link = () => describeLinkPath(props.peer.link_path, props.peer.rtt_ms);
-  const ip = () => props.peer.tailnet_ips?.[0] ?? "No IP";
+  const s = props.store;
+  const link = () => describeLinkPath(props.peer.link_path, props.peer.rtt_ms, s.locale());
+  const ip = () => props.peer.tailnet_ips?.[0] ?? s.t("remote.noIp");
 
   return (
     <BaseButton
@@ -44,7 +46,7 @@ function PeerListItem(props: {
           </Text>
         </View>
         <If when={props.attachedCount > 0}>
-          <Badge label={`${props.attachedCount} attached`} tone="success" />
+          <Badge label={s.t("remote.attachedCount", { count: props.attachedCount })} tone="success" />
         </If>
       </View>
 
@@ -53,7 +55,7 @@ function PeerListItem(props: {
       <View class="flex-row flex-wrap items-center gap-1.5">
         <If
           when={props.peer.online}
-          else={<Badge label="Offline" tone="neutral" />}
+          else={<Badge label={s.t("status.offline")} tone="neutral" />}
         >
           <Badge label={link().label} tone={link().tone} dot />
         </If>
@@ -72,7 +74,7 @@ export function RemoteUsbView(props: { store: AppStore }) {
   const selectedPeer = () => s.selectedPeerObj();
   const selectedLink = () => {
     const p = selectedPeer();
-    return p ? describeLinkPath(p.link_path, p.rtt_ms) : null;
+    return p ? describeLinkPath(p.link_path, p.rtt_ms, s.locale()) : null;
   };
 
   const attachmentForSlot = (peerHost: string, slotId: string): LocalAttachmentInfo | null => {
@@ -95,14 +97,17 @@ export function RemoteUsbView(props: { store: AppStore }) {
         <View class="flex-row items-center justify-between border-b border-border px-4 py-3">
           <View>
             <Text role="header" class="text-xs font-semibold uppercase tracking-wider text-foreground">
-              Tailnet Peers
+              {s.t("remote.peersHeader")}
             </Text>
             <Text class="text-[11px] text-muted-foreground">
-              {s.peers().filter((p) => p.online).length} online · {s.peers().length} total
+              {s.t("remote.peersCount", {
+                online: s.peers().filter((p) => p.online).length,
+                total: s.peers().length,
+              })}
             </Text>
           </View>
           <ActionButton
-            label="Refresh"
+            label={s.t("action.refresh")}
             icon="refresh"
             variant="ghost"
             size="sm"
@@ -117,17 +122,19 @@ export function RemoteUsbView(props: { store: AppStore }) {
               <View class="items-center gap-2 rounded-xl border border-border bg-card p-5">
                 <Icon name="globe" size={20} color="muted-foreground" />
                 <Text class="text-center text-xs font-semibold text-foreground">
-                  {s.nodeState() === "online" ? "No Peers Found Yet" : "Node Offline"}
+                  {s.nodeState() === "online"
+                    ? s.t("remote.noPeersOnline")
+                    : s.t("remote.noPeersOffline")}
                 </Text>
                 <Text class="text-center text-[11px] leading-4 text-muted-foreground">
                   {s.nodeState() === "online"
-                    ? "Bring another TailCable host online on the same Tailnet or Headscale server."
-                    : "Start your TailCable node or toggle Demo Preview to browse remote machines."}
+                    ? s.t("remote.noPeersOnlineDesc")
+                    : s.t("remote.noPeersOfflineDesc")}
                 </Text>
-                <If when={!s.demoMode() && s.nodeState() !== "online"}>
+                <If when={s.nodeState() !== "online"}>
                   <View class="pt-1">
                     <ActionButton
-                      label="Start Node"
+                      label={s.t("action.startNode")}
                       icon="play"
                       variant="primary"
                       size="sm"
@@ -141,6 +148,7 @@ export function RemoteUsbView(props: { store: AppStore }) {
             <Each of={s.peers()} key={(p) => p.node_id}>
               {(peer) => (
                 <PeerListItem
+                  store={s}
                   peer={peer()}
                   selected={s.selectedPeer() === peer().hostname}
                   attachedCount={countAttachmentsForPeer(peer().hostname)}
@@ -154,16 +162,15 @@ export function RemoteUsbView(props: { store: AppStore }) {
 
       {/* Right Pane: Selected Peer Shared Slots & Active Sticky Attachments */}
       <Scroll class="flex-1" contentClass="p-6 gap-4">
-        {/* Sticky Re-enumeration & Active Attachments Strip */}
         <If when={s.attachments().length > 0}>
           <Card
-            title="Active Sticky Attachments (Client B)"
-            subtitle="Live virtual USB bridges running on this machine"
+            title={s.t("remote.activeAttachments.title")}
+            subtitle={s.t("remote.activeAttachments.sub")}
           >
             <View class="gap-2.5">
               <Each of={s.attachments()} key={(att) => att.attachment_id}>
                 {(att) => {
-                  const stateMeta = () => getSlotStateMeta(att().state);
+                  const stateMeta = () => getSlotStateMeta(att().state, s.locale());
                   return (
                     <View
                       testID={`active-attachment-${att().attachment_id}`}
@@ -182,16 +189,19 @@ export function RemoteUsbView(props: { store: AppStore }) {
                               dot={stateMeta().dot}
                             />
                             <If when={att().sticky}>
-                              <Badge label="Auto-Reattach" tone="info" />
+                              <Badge label={s.t("topo.card.stickyGuard")} tone="info" />
                             </If>
                           </View>
                           <Text class="font-mono text-[11px] text-muted-foreground">
-                            Bridge {att().local_bridge_addr ?? "pending"} · Lease {att().lease_id}
+                            {s.t("topo.card.bridge", {
+                              addr: att().local_bridge_addr ?? s.t("remote.bridgePending"),
+                            })}{" "}
+                            · Lease {att().lease_id}
                           </Text>
                         </View>
                         <ActionButton
                           testID={`detach-active-${att().attachment_id}`}
-                          label="Detach"
+                          label={s.t("remote.detachBtn")}
                           icon="unplug"
                           variant="outline"
                           size="sm"
@@ -219,25 +229,13 @@ export function RemoteUsbView(props: { store: AppStore }) {
           </Card>
         </If>
 
-        {/* Selected Peer Header + Pre-Flash DERP Warning */}
         <If
           when={selectedPeer()}
           else={
             <EmptyState
               icon="server"
-              title="Select a Tailnet Peer"
-              description="Choose an online TailCable machine on the left to inspect its shared USB slots, link RTT, and attach devices with sticky auto-reattach."
-              actions={
-                <If when={!s.demoMode()}>
-                  <ActionButton
-                    label="Try Demo Preview"
-                    icon="zap"
-                    variant="outline"
-                    size="sm"
-                    onPress={() => s.setDemoMode(true)}
-                  />
-                </If>
-              }
+              title={s.t("remote.selectPeer.title")}
+              description={s.t("remote.selectPeer.desc")}
             />
           }
         >
@@ -251,9 +249,7 @@ export function RemoteUsbView(props: { store: AppStore }) {
                       {peer().hostname}
                     </Text>
                     <If when={selectedLink()}>
-                      {(link) => (
-                        <Badge label={link().label} tone={link().tone} dot />
-                      )}
+                      {(link) => <Badge label={link().label} tone={link().tone} dot />}
                     </If>
                   </View>
                   <Text class="font-mono text-xs text-muted-foreground">
@@ -263,16 +259,14 @@ export function RemoteUsbView(props: { store: AppStore }) {
                   </Text>
                 </View>
 
-                <View class="flex-row items-center gap-3">
-                  <ActionButton
-                    label="Reload Slots"
-                    icon="refresh"
-                    variant="outline"
-                    size="sm"
-                    busy={s.remoteLoading()}
-                    onPress={() => void s.selectPeer(peer().hostname)}
-                  />
-                </View>
+                <ActionButton
+                  label={s.t("remote.reloadSlots")}
+                  icon="refresh"
+                  variant="outline"
+                  size="sm"
+                  busy={s.remoteLoading()}
+                  onPress={() => void s.selectPeer(peer().hostname)}
+                />
               </View>
 
               {/* Prominent Amber Pre-Flash DERP Relay Warning Banner */}
@@ -280,10 +274,15 @@ export function RemoteUsbView(props: { store: AppStore }) {
                 <Banner
                   testID="derp-preflash-warning"
                   tone="warning"
-                  title="Pre-Flash Warning: Relayed via DERP (Not Direct P2P)"
-                  message={`Traffic to ${peer().hostname} is relayed through DERP region '${selectedLink()?.region ?? "unknown"}'${
-                    typeof peer().rtt_ms === "number" ? ` (~${Math.round(peer().rtt_ms!)} ms RTT)` : ""
-                  }. High-throughput Fastboot, EDL 9008, and DFU flashing can stall or time out on relayed links. Prefer a Direct P2P UDP path before flashing partitions.`}
+                  title={s.t("remote.derpWarning.title")}
+                  message={s.t("remote.derpWarning.msg", {
+                    peer: peer().hostname,
+                    region: selectedLink()?.region ?? "relay",
+                    rtt:
+                      typeof peer().rtt_ms === "number"
+                        ? ` (~${Math.round(peer().rtt_ms!)} ms)`
+                        : "",
+                  })}
                 />
               </If>
 
@@ -291,25 +290,23 @@ export function RemoteUsbView(props: { store: AppStore }) {
               <View class="rounded-xl border border-border bg-card px-4 py-3">
                 <SwitchControl
                   testID="sticky-attach-switch"
-                  label="Sticky Auto-Reattach (自动重挂)"
-                  description="Keep exclusive slot lease alive and automatically re-attach across ADB -> Fastboot -> EDL -> OS re-enumeration"
+                  label={s.t("remote.stickyToggle.label")}
+                  description={s.t("remote.stickyToggle.desc")}
                   checked={stickyAutoReattach()}
                   onChange={(on) => stickyAutoReattach.set(on)}
                 />
               </View>
 
-              {/* Remote fetch error */}
               <If when={s.remoteError()}>
                 {(err) => (
                   <Banner
                     tone="danger"
-                    title={`Could not query shared slots on ${peer().hostname}`}
+                    title={s.t("remote.queryErrorTitle", { peer: peer().hostname })}
                     message={err()}
                   />
                 )}
               </If>
 
-              {/* Shared Slots List */}
               <If
                 when={s.remoteSlots().length > 0}
                 else={
@@ -317,13 +314,13 @@ export function RemoteUsbView(props: { store: AppStore }) {
                     icon="usb"
                     title={
                       s.remoteLoading()
-                        ? `Querying ${peer().hostname}...`
-                        : `No Shared USB Slots on ${peer().hostname}`
+                        ? s.t("remote.slotsLoadingTitle", { peer: peer().hostname })
+                        : s.t("remote.slotsEmptyTitle", { peer: peer().hostname })
                     }
                     description={
                       peer().online
-                        ? `Run \`tailcable share --port <slot>\` or click Share Port on ${peer().hostname} to export a physical USB slot.`
-                        : `${peer().hostname} is currently offline.`
+                        ? s.t("remote.slotsEmptyDesc", { peer: peer().hostname })
+                        : s.t("topo.right.remoteOffline", { peer: peer().hostname })
                     }
                   />
                 }
@@ -334,12 +331,12 @@ export function RemoteUsbView(props: { store: AppStore }) {
                       const att = () => attachmentForSlot(peer().hostname, slot().slot_id);
                       const isAttachedHere = () => Boolean(att());
                       const stateMeta = () =>
-                        getSlotStateMeta(att()?.state ?? slot().state);
+                        getSlotStateMeta(att()?.state ?? slot().state, s.locale());
                       const modeMeta = () =>
                         slot().current_device
-                          ? getModeMeta(slot().current_device!.inferred_mode)
+                          ? getModeMeta(slot().current_device!.inferred_mode, s.locale())
                           : null;
-                      const shareDesc = () => describeShareMode(slot().share_mode);
+                      const shareDesc = () => describeShareMode(slot().share_mode, s.locale());
                       const attachKey = () => `${peer().hostname}/${slot().slot_id}`;
 
                       return (
@@ -354,8 +351,8 @@ export function RemoteUsbView(props: { store: AppStore }) {
                               <View class="flex-row flex-wrap items-center gap-2">
                                 <Text class="text-sm font-semibold text-card-foreground">
                                   {slot().current_device
-                                    ? formatDeviceName(slot().current_device!)
-                                    : `Shared Slot ${slot().slot_id}`}
+                                    ? formatDeviceName(slot().current_device!, s.locale())
+                                    : s.t("topo.card.slot", { slot: slot().slot_id })}
                                 </Text>
                                 <If when={modeMeta()}>
                                   {(m) => <Badge label={m().label} tone={m().tone} />}
@@ -368,11 +365,17 @@ export function RemoteUsbView(props: { store: AppStore }) {
                               </View>
 
                               <View class="flex-row flex-wrap items-center gap-2">
-                                <Badge label={`Slot ${slot().slot_id}`} tone="info" mono />
+                                <Badge
+                                  label={s.t("topo.card.slot", { slot: slot().slot_id })}
+                                  tone="info"
+                                  mono
+                                />
                                 <Badge label={shareDesc().badge} tone="neutral" />
                                 <If when={shareDesc().companions.length > 0}>
                                   <Badge
-                                    label={`Companion ${shareDesc().companions.join(", ")}`}
+                                    label={s.t("topo.card.companion", {
+                                      ports: shareDesc().companions.join(", "),
+                                    })}
                                     tone="success"
                                     mono
                                   />
@@ -389,7 +392,7 @@ export function RemoteUsbView(props: { store: AppStore }) {
                                 <If when={slot().active_lease_holder}>
                                   {(holder) => (
                                     <Text class="text-xs text-muted-foreground">
-                                      Lease: {holder()}
+                                      {s.t("remote.leaseLabel", { holder: holder() })}
                                     </Text>
                                   )}
                                 </If>
@@ -404,8 +407,8 @@ export function RemoteUsbView(props: { store: AppStore }) {
                                     testID={`attach-btn-${slot().slot_id}`}
                                     label={
                                       stickyAutoReattach()
-                                        ? "Attach (自动重挂)"
-                                        : "Attach"
+                                        ? s.t("remote.attachStickyBtn")
+                                        : s.t("remote.attachBtn")
                                     }
                                     icon="link"
                                     variant={
@@ -426,7 +429,7 @@ export function RemoteUsbView(props: { store: AppStore }) {
                               >
                                 <ActionButton
                                   testID={`detach-btn-${slot().slot_id}`}
-                                  label="Detach"
+                                  label={s.t("remote.detachBtn")}
                                   icon="unplug"
                                   variant="outline"
                                   size="sm"
@@ -437,20 +440,21 @@ export function RemoteUsbView(props: { store: AppStore }) {
                             </View>
                           </View>
 
-                          {/* Live Re-enumeration Status Bar when attached */}
                           <If when={att()}>
                             {(a) => (
                               <View class="flex-row items-center justify-between rounded-lg border border-border bg-surface-subtle px-3 py-2">
                                 <Text class="font-mono text-[11px] text-muted-foreground">
-                                  Local USB/IP Bridge: {a().local_bridge_addr ?? "allocating..."} ·
-                                  BusID: {a().busid ?? "waiting"}
+                                  {s.t("topo.card.bridge", {
+                                    addr: a().local_bridge_addr ?? s.t("remote.bridgePending"),
+                                  })}{" "}
+                                  · BusID: {a().busid ?? s.t("remote.bridgeWaiting")}
                                 </Text>
                                 <Text class="text-xs font-medium text-foreground">
                                   {a().state === "reenumerating"
-                                    ? "Holding lease across USB mode switch..."
+                                    ? s.t("remote.holdingLease")
                                     : a().sticky
-                                      ? "Sticky lease armed"
-                                      : "Single session"}
+                                      ? s.t("remote.stickyArmed")
+                                      : s.t("remote.singleSession")}
                                 </Text>
                               </View>
                             )}

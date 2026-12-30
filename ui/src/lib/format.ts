@@ -3,6 +3,7 @@ import type {
   DoctorReport,
   InferredDeviceMode,
   LinkPath,
+  Locale,
   PhysicalSlotId,
   PortAddress,
   ShareMode,
@@ -35,7 +36,7 @@ export function formatVidPid(vid: number, pid: number): string {
   return `${v}:${p}`;
 }
 
-export function formatDeviceName(device: UsbDeviceSummary): string {
+export function formatDeviceName(device: UsbDeviceSummary, locale: Locale = "zh-CN"): string {
   const m = device.manufacturer?.trim();
   const p = device.product?.trim();
   if (m && p) {
@@ -43,7 +44,8 @@ export function formatDeviceName(device: UsbDeviceSummary): string {
   }
   if (p) return p;
   if (m) return m;
-  return `USB Device (${formatVidPid(device.vid, device.pid)})`;
+  const fallbackPrefix = locale === "zh-CN" ? "USB 设备" : "USB Device";
+  return `${fallbackPrefix} (${formatVidPid(device.vid, device.pid)})`;
 }
 
 export function formatSpeed(speed: UsbSpeed): { short: string; label: string; isSuper: boolean } {
@@ -61,7 +63,7 @@ export function formatSpeed(speed: UsbSpeed): { short: string; label: string; is
     case "wireless":
       return { short: "Wireless", label: "Wireless USB", isSuper: false };
     default:
-      return { short: "USB", label: "Unknown speed", isSuper: false };
+      return { short: "USB", label: "USB", isSuper: false };
   }
 }
 
@@ -72,7 +74,8 @@ export interface ModeMeta {
   category: "flashing" | "debug" | "storage" | "other";
 }
 
-export function getModeMeta(mode: InferredDeviceMode): ModeMeta {
+export function getModeMeta(mode: InferredDeviceMode, locale: Locale = "zh-CN"): ModeMeta {
+  const zh = locale === "zh-CN";
   switch (mode) {
     case "adb":
       return { label: "ADB", shortLabel: "ADB", tone: "info", category: "flashing" };
@@ -85,32 +88,55 @@ export function getModeMeta(mode: InferredDeviceMode): ModeMeta {
     case "dfu":
       return { label: "DFU", shortLabel: "DFU", tone: "warning", category: "flashing" };
     case "cdc_serial":
-      return { label: "CDC-Serial", shortLabel: "Serial", tone: "success", category: "debug" };
+      return {
+        label: zh ? "串口 CDC" : "CDC-Serial",
+        shortLabel: zh ? "串口" : "Serial",
+        tone: "success",
+        category: "debug",
+      };
     case "jtag_swd":
       return { label: "JTAG / SWD", shortLabel: "JTAG", tone: "success", category: "debug" };
     case "uf2_mass_storage":
-      return { label: "UF2 Boot", shortLabel: "UF2", tone: "info", category: "flashing" };
+      return {
+        label: zh ? "UF2 引导" : "UF2 Boot",
+        shortLabel: "UF2",
+        tone: "info",
+        category: "flashing",
+      };
     case "mass_storage":
-      return { label: "Mass Storage", shortLabel: "Storage", tone: "neutral", category: "storage" };
+      return {
+        label: zh ? "大容量存储" : "Mass Storage",
+        shortLabel: zh ? "存储" : "Storage",
+        tone: "neutral",
+        category: "storage",
+      };
     default:
       return { label: "USB", shortLabel: "USB", tone: "neutral", category: "other" };
   }
 }
 
-export function getSlotStateMeta(state: SlotState): {
+export function getSlotStateMeta(
+  state: SlotState,
+  locale: Locale = "zh-CN",
+): {
   label: string;
   tone: BadgeTone;
   dot: boolean;
 } {
+  const zh = locale === "zh-CN";
   switch (state) {
     case "attached":
-      return { label: "Attached", tone: "success", dot: true };
+      return { label: zh ? "已挂载" : "Attached", tone: "success", dot: true };
     case "reenumerating":
-      return { label: "Re-enumerating...", tone: "warning", dot: true };
+      return {
+        label: zh ? "切换模式重连中..." : "Re-enumerating...",
+        tone: "warning",
+        dot: true,
+      };
     case "waiting_device":
-      return { label: "Waiting Device", tone: "info", dot: true };
+      return { label: zh ? "等待设备接入" : "Waiting Device", tone: "info", dot: true };
     default:
-      return { label: "Available", tone: "neutral", dot: false };
+      return { label: zh ? "可挂载" : "Available", tone: "neutral", dot: false };
   }
 }
 
@@ -125,7 +151,9 @@ export interface LinkPathSummary {
 export function describeLinkPath(
   path: LinkPath | null | undefined,
   rttMs?: number | null,
+  locale: Locale = "zh-CN",
 ): LinkPathSummary {
+  const zh = locale === "zh-CN";
   const rttSuffix =
     typeof rttMs === "number" && Number.isFinite(rttMs)
       ? ` · ${rttMs < 10 ? rttMs.toFixed(1) : Math.round(rttMs)} ms`
@@ -134,15 +162,15 @@ export function describeLinkPath(
   if (!path) {
     return {
       kind: "unknown",
-      label: "Path Pending",
-      detail: "Awaiting peer traffic",
+      label: zh ? "路径探测中" : "Path Pending",
+      detail: zh ? "等待对端建链" : "Awaiting peer traffic",
       tone: "neutral",
     };
   }
   if ("direct" in path) {
     return {
       kind: "direct",
-      label: `Direct P2P${rttSuffix}`,
+      label: `${zh ? "直连 P2P" : "Direct P2P"}${rttSuffix}`,
       detail: path.direct,
       tone: "success",
     };
@@ -150,30 +178,34 @@ export function describeLinkPath(
   const region = path.derp_relay.region;
   return {
     kind: "derp",
-    label: `DERP (${region})${rttSuffix}`,
-    detail: `Relayed via ${region}`,
+    label: `${zh ? "中继 DERP" : "DERP"} (${region})${rttSuffix}`,
+    detail: zh ? `经由 ${region} 中继转发` : `Relayed via ${region}`,
     tone: "warning",
     region,
   };
 }
 
-export function describeShareMode(mode: ShareMode): {
+export function describeShareMode(
+  mode: ShareMode,
+  locale: Locale = "zh-CN",
+): {
   badge: string;
   detail: string;
   companions: string[];
 } {
+  const zh = locale === "zh-CN";
   if (mode.mode === "port_sticky") {
     const primary = formatSlotId(mode);
     const companions = formatCompanions(mode);
     return {
-      badge: "Port-Sticky",
-      detail: `Slot ${primary}`,
+      badge: zh ? "物理口锁定" : "Port-Sticky",
+      detail: zh ? `物理口 ${primary}` : `Slot ${primary}`,
       companions,
     };
   }
   const vp = formatVidPid(mode.vid, mode.pid);
   return {
-    badge: "VID:PID Match",
+    badge: zh ? "VID:PID 匹配" : "VID:PID Match",
     detail: mode.serial ? `${vp} (sn:${mode.serial})` : vp,
     companions: [],
   };
@@ -204,8 +236,19 @@ export function extractRemediationCommand(remediation: string | null | undefined
   return trimmed;
 }
 
-export function formatDoctorTitle(report: DoctorReport): string {
-  const map: Record<string, string> = {
+export function formatDoctorTitle(report: DoctorReport, locale: Locale = "zh-CN"): string {
+  const zhMap: Record<string, string> = {
+    "macos.iokit_usb": "macOS IOKit USB 拓扑枚举",
+    "macos.microvm_runtime": "macOS 微型虚拟机运行时（vfkit / Lima / OrbStack）",
+    "macos.microvm_image": "macOS 微型虚拟机 Linux 内核与 Initramfs",
+    "windows.usbip_win2": "Windows 刷机端虚拟 USB 驱动（usbip-win2）",
+    "windows.usbipd_win": "Windows 共享端 USB 捕获助手（usbipd-win）",
+    "windows.winusb": "Windows WinUSB 与设备访问",
+    "linux.sysfs_usb": "Linux sysfs USB 拓扑识别",
+    "linux.vhci_hcd": "Linux 内核虚拟 USB 驱动（vhci_hcd）",
+    "linux.udev_permissions": "Linux USB 设备权限（udev）",
+  };
+  const enMap: Record<string, string> = {
     "macos.iokit_usb": "macOS IOKit USB Enumeration",
     "macos.microvm_runtime": "macOS Micro-VM Runtime (vfkit / Lima / OrbStack)",
     "macos.microvm_image": "macOS Micro-VM Linux Kernel & Initramfs",
@@ -216,17 +259,31 @@ export function formatDoctorTitle(report: DoctorReport): string {
     "linux.vhci_hcd": "Linux Kernel Virtual USB Driver (vhci_hcd)",
     "linux.udev_permissions": "Linux USB Device Permissions (udev)",
   };
+  const map = locale === "zh-CN" ? zhMap : enMap;
   if (map[report.name]) return map[report.name];
   return report.name
     .replace(/[._-]+/g, " ")
     .replace(/\b\w/g, (ch) => ch.toUpperCase());
 }
 
-export function formatTimestamp(ts: number | null): string {
-  if (!ts) return "Never";
+export function formatTimestamp(ts: number | null, neverLabel = "从未"): string {
+  if (!ts) return neverLabel;
   const d = new Date(ts);
   const hh = String(d.getHours()).padStart(2, "0");
   const mm = String(d.getMinutes()).padStart(2, "0");
   const ss = String(d.getSeconds()).padStart(2, "0");
   return `${hh}:${mm}:${ss}`;
+}
+
+export function formatOsLabel(osName: string): string {
+  switch (osName) {
+    case "macos":
+      return "macOS";
+    case "windows":
+      return "Windows";
+    case "linux":
+      return "Linux";
+    default:
+      return osName;
+  }
 }

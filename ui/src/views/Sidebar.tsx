@@ -6,7 +6,6 @@ import type { AppStore, NodeDisplayState } from "../lib/store";
 import type { NavTab, ThemePreference } from "../lib/types";
 import { Badge } from "../ui/Badge";
 import { Icon, type IconName } from "../ui/Icon";
-import { SwitchControl } from "../ui/SwitchControl";
 
 function nodeDotClass(state: NodeDisplayState): string {
   switch (state) {
@@ -17,19 +16,6 @@ function nodeDotClass(state: NodeDisplayState): string {
       return "bg-warning";
     default:
       return "bg-muted-foreground";
-  }
-}
-
-function nodeLabel(state: NodeDisplayState): string {
-  switch (state) {
-    case "online":
-      return "Online";
-    case "needs_login":
-      return "Needs Login";
-    case "starting":
-      return "Starting...";
-    default:
-      return "Offline";
   }
 }
 
@@ -84,7 +70,7 @@ function ThemeChip(props: {
     <BaseButton
       testID={`theme-${props.pref}`}
       selected={props.active}
-      accessibilityLabel={`Theme: ${props.label}`}
+      accessibilityLabel={props.label}
       onPress={props.onPress}
       class="flex-1 flex-row items-center justify-center gap-1 rounded-md py-1.5 hover:bg-sidebar-accent selected:bg-card selected:border selected:border-border transition-colors"
     >
@@ -101,12 +87,25 @@ function ThemeChip(props: {
 export function Sidebar(props: { store: AppStore }) {
   const s = props.store;
 
+  const nodeLabel = () => {
+    switch (s.nodeState()) {
+      case "online":
+        return s.t("status.online");
+      case "needs_login":
+        return s.t("status.needsLogin");
+      case "starting":
+        return s.t("status.starting");
+      default:
+        return s.t("status.offline");
+    }
+  };
+
   const selfHostname = () =>
     s.meshStatus()?.self_node?.hostname ||
     s.config().hostname ||
-    "Local Node";
+    s.t("sidebar.localNode");
 
-  const selfIp = () => s.meshStatus()?.self_node?.tailnet_ips?.[0] ?? "Not connected";
+  const selfIp = () => s.meshStatus()?.self_node?.tailnet_ips?.[0] ?? s.t("sidebar.nodeOfflineIp");
 
   const doctorBadgeTone = () => {
     const reports = s.doctorReports();
@@ -123,8 +122,10 @@ export function Sidebar(props: { store: AppStore }) {
     return null;
   };
 
+  const activeRoutesCount = () => s.sharedSlots().length + s.attachments().length;
+
   return (
-    <View class="w-[248px] justify-between border-r border-sidebar-border bg-sidebar p-3.5">
+    <View class="w-[244px] justify-between border-r border-sidebar-border bg-sidebar p-3.5">
       <View class="gap-4">
         {/* Brand Lockup */}
         <View class="flex-row items-center justify-between px-1 pt-0.5">
@@ -134,7 +135,7 @@ export function Sidebar(props: { store: AppStore }) {
               <Text class="text-sm font-bold tracking-tight text-sidebar-foreground">
                 TailCable
               </Text>
-              <Text class="text-[11px] text-muted-foreground">USB over Tailnet</Text>
+              <Text class="text-[11px] text-muted-foreground">{s.t("brand.tagline")}</Text>
             </View>
           </View>
           <Badge label="v0.1" tone="neutral" mono />
@@ -145,12 +146,16 @@ export function Sidebar(props: { store: AppStore }) {
           <View class="flex-row items-center justify-between gap-2">
             <View class="flex-row items-center gap-2">
               <View class={`h-2 w-2 rounded-full ${nodeDotClass(s.nodeState())}`} />
-              <Text class="text-xs font-semibold text-card-foreground">
-                {nodeLabel(s.nodeState())}
-              </Text>
+              <Text class="text-xs font-semibold text-card-foreground">{nodeLabel()}</Text>
             </View>
-            <If when={s.demoMode()}>
-              <Badge label="Demo" tone="info" />
+            <If when={s.peers().filter((p) => p.online).length > 0}>
+              <Badge
+                label={s.t("sidebar.onlinePeers", {
+                  count: s.peers().filter((p) => p.online).length,
+                })}
+                tone="success"
+                mono
+              />
             </If>
           </View>
           <View class="gap-0.5">
@@ -162,20 +167,22 @@ export function Sidebar(props: { store: AppStore }) {
         {/* Primary Navigation */}
         <View class="gap-1">
           <Text class="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Workspace
+            {s.t("sidebar.workspace")}
           </Text>
           <NavRow
-            id="overview"
-            label="Overview"
-            sublabel="Node & Connection"
-            icon="activity"
-            selected={s.activeTab() === "overview"}
-            onPress={() => s.activeTab.set("overview")}
+            id="topology"
+            label={s.t("nav.topology.title")}
+            sublabel={s.t("nav.topology.sub")}
+            icon="network"
+            selected={s.activeTab() === "topology"}
+            badgeText={activeRoutesCount() > 0 ? String(activeRoutesCount()) : null}
+            badgeTone={activeRoutesCount() > 0 ? "info" : "neutral"}
+            onPress={() => s.activeTab.set("topology")}
           />
           <NavRow
             id="local"
-            label="Local USB"
-            sublabel="本机共享 · Host A"
+            label={s.t("nav.local.title")}
+            sublabel={s.t("nav.local.sub")}
             icon="usb"
             selected={s.activeTab() === "local"}
             badgeText={s.localDevices().length > 0 ? String(s.localDevices().length) : null}
@@ -184,8 +191,8 @@ export function Sidebar(props: { store: AppStore }) {
           />
           <NavRow
             id="remote"
-            label="Remote USB"
-            sublabel="远端刷机 · Client B"
+            label={s.t("nav.remote.title")}
+            sublabel={s.t("nav.remote.sub")}
             icon="server"
             selected={s.activeTab() === "remote"}
             badgeText={
@@ -200,47 +207,45 @@ export function Sidebar(props: { store: AppStore }) {
           />
           <NavRow
             id="doctor"
-            label="Doctor"
-            sublabel="环境体检 · Drivers"
+            label={s.t("nav.doctor.title")}
+            sublabel={s.t("nav.doctor.sub")}
             icon="shield-check"
             selected={s.activeTab() === "doctor"}
             badgeText={doctorBadgeText()}
             badgeTone={doctorBadgeTone()}
             onPress={() => s.activeTab.set("doctor")}
           />
+          <NavRow
+            id="settings"
+            label={s.t("nav.settings.title")}
+            sublabel={s.t("nav.settings.sub")}
+            icon="settings"
+            selected={s.activeTab() === "settings"}
+            onPress={() => s.activeTab.set("settings")}
+          />
         </View>
       </View>
 
-      {/* Sidebar Footer: Appearance & Preview Toggle */}
-      <View class="gap-3 border-t border-sidebar-border pt-3">
-        <View class="gap-1.5">
-          <SwitchControl
-            testID="demo-mode-switch"
-            label="Demo Preview"
-            description="Explore sample USB & peers"
-            checked={s.demoMode()}
-            onChange={(on) => s.setDemoMode(on)}
-          />
-        </View>
-
+      {/* Sidebar Footer: Appearance & Sync Status */}
+      <View class="gap-2.5 border-t border-sidebar-border pt-3">
         <View class="flex-row gap-1 rounded-lg bg-secondary p-1">
           <ThemeChip
             pref="light"
-            label="Light"
+            label={s.t("theme.light")}
             icon="sun"
             active={s.themePref() === "light"}
             onPress={() => s.setThemePreference("light")}
           />
           <ThemeChip
             pref="dark"
-            label="Dark"
+            label={s.t("theme.dark")}
             icon="moon"
             active={s.themePref() === "dark"}
             onPress={() => s.setThemePreference("dark")}
           />
           <ThemeChip
             pref="system"
-            label="Auto"
+            label={s.t("theme.system")}
             icon="monitor"
             active={s.themePref() === "system"}
             onPress={() => s.setThemePreference("system")}
@@ -249,10 +254,12 @@ export function Sidebar(props: { store: AppStore }) {
 
         <View class="flex-row items-center justify-between px-1">
           <Text class="text-[11px] text-muted-foreground">
-            Synced {formatTimestamp(s.lastUpdated())}
+            {s.t("sidebar.synced", {
+              time: formatTimestamp(s.lastUpdated(), s.t("sidebar.never")),
+            })}
           </Text>
           <Text class="font-mono text-[10px] text-muted-foreground">
-            {s.demoMode() ? "preview" : s.resolvedBinary() ? "cli-ok" : "standby"}
+            {s.resolvedBinary() ? s.t("sidebar.cliReady") : s.t("sidebar.cliStandby")}
           </Text>
         </View>
       </View>

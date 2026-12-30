@@ -8,8 +8,8 @@
   "singleInstance": true,
   "window": {
     "title": "TailCable",
-    "defaultSize": { "width": 1140, "height": 760 },
-    "minSize": { "width": 880, "height": 580 }
+    "defaultSize": { "width": 1180, "height": 760 },
+    "minSize": { "width": 920, "height": 600 }
   },
   "application": {
     "quitMode": "lastWindowClosed"

@@ -1,37 +1,25 @@
 import { Text, View } from "nsh";
 import type { AppStore } from "../lib/store";
-import type { NavTab } from "../lib/types";
 import { Badge } from "../ui/Badge";
 import { ActionButton } from "../ui/Button";
 
-function tabHeading(tab: NavTab): { title: string; subtitle: string } {
-  switch (tab) {
-    case "overview":
-      return {
-        title: "Node Overview",
-        subtitle: "Embedded Tailnet node, link health, and active USB leases",
-      };
-    case "local":
-      return {
-        title: "Local USB Devices",
-        subtitle: "Host A · Bind physical ports sticky across ADB, Fastboot, EDL & DFU reboots",
-      };
-    case "remote":
-      return {
-        title: "Remote Peers & USB",
-        subtitle: "Client B · Attach remote hardware slots with sticky auto-reattach",
-      };
-    case "doctor":
-      return {
-        title: "Environment Doctor",
-        subtitle: "Verify OS virtual USB drivers, permissions, and flashing prerequisites",
-      };
-  }
-}
-
 export function HeaderBar(props: { store: AppStore }) {
   const s = props.store;
-  const heading = () => tabHeading(s.activeTab());
+
+  const heading = () => {
+    switch (s.activeTab()) {
+      case "topology":
+        return { title: s.t("header.topology.title"), subtitle: s.t("header.topology.sub") };
+      case "local":
+        return { title: s.t("header.local.title"), subtitle: s.t("header.local.sub") };
+      case "remote":
+        return { title: s.t("header.remote.title"), subtitle: s.t("header.remote.sub") };
+      case "doctor":
+        return { title: s.t("header.doctor.title"), subtitle: s.t("header.doctor.sub") };
+      case "settings":
+        return { title: s.t("header.settings.title"), subtitle: s.t("header.settings.sub") };
+    }
+  };
 
   const linkPill = () => {
     const h = s.linkHealthSummary();
@@ -41,27 +29,30 @@ export function HeaderBar(props: { store: AppStore }) {
           ? ` · ${h.minDirectRttMs < 10 ? h.minDirectRttMs.toFixed(1) : Math.round(h.minDirectRttMs)} ms`
           : "";
       return {
-        label: `Direct P2P (${h.directCount})${rtt}`,
+        label: `${s.t("status.directP2pCount", { count: h.directCount })}${rtt}`,
         tone: "success" as const,
         dot: true,
       };
     }
     if (h.kind === "derp") {
       return {
-        label: `DERP Relay (${h.derpCount}) · Slow`,
+        label: s.t("status.derpRelayCount", { count: h.derpCount }),
         tone: "warning" as const,
         dot: true,
       };
     }
     if (h.kind === "idle") {
       return {
-        label: `Tailnet Ready · ${h.onlinePeers} peers`,
+        label: s.t("status.tailnetReady", { count: h.onlinePeers }),
         tone: "info" as const,
         dot: true,
       };
     }
     return {
-      label: s.nodeState() === "needs_login" ? "Awaiting Login" : "Node Offline",
+      label:
+        s.nodeState() === "needs_login"
+          ? s.t("status.awaitingLogin")
+          : s.t("status.nodeOffline"),
       tone: s.nodeState() === "needs_login" ? ("warning" as const) : ("neutral" as const),
       dot: true,
     };
@@ -86,7 +77,7 @@ export function HeaderBar(props: { store: AppStore }) {
 
         <ActionButton
           testID="header-refresh-btn"
-          label="Refresh"
+          label={s.t("action.refresh")}
           icon="refresh"
           variant="outline"
           size="sm"
@@ -99,7 +90,7 @@ export function HeaderBar(props: { store: AppStore }) {
           else={
             <ActionButton
               testID="header-start-btn"
-              label="Start Node"
+              label={s.t("action.startNode")}
               icon="play"
               variant="primary"
               size="sm"
@@ -110,7 +101,7 @@ export function HeaderBar(props: { store: AppStore }) {
         >
           <ActionButton
             testID="header-stop-btn"
-            label="Stop Node"
+            label={s.t("action.stopNode")}
             icon="square"
             variant="danger"
             size="sm"

@@ -9,6 +9,7 @@ import {
   getModeMeta,
   getSlotStateMeta,
 } from "../lib/format";
+import type { I18nKey } from "../lib/i18n";
 import type { AppStore } from "../lib/store";
 import type { LocalUsbDeviceInfo } from "../lib/types";
 import { Badge } from "../ui/Badge";
@@ -56,7 +57,7 @@ export function LocalUsbView(props: { store: AppStore }) {
     return s.localDevices().filter((dev) => {
       if (f === "all") return true;
       if (f === "shared") return dev.shared;
-      const meta = getModeMeta(dev.device.inferred_mode);
+      const meta = getModeMeta(dev.device.inferred_mode, s.locale());
       if (f === "flashing") return meta.category === "flashing";
       if (f === "debug") return meta.category === "debug";
       return true;
@@ -109,11 +110,11 @@ export function LocalUsbView(props: { store: AppStore }) {
     );
   };
 
-  const filters: { id: DeviceFilter; label: string }[] = [
-    { id: "all", label: "All Devices" },
-    { id: "flashing", label: "Flashing (ADB / Fastboot / EDL)" },
-    { id: "debug", label: "Serial & JTAG" },
-    { id: "shared", label: "Shared" },
+  const filters: { id: DeviceFilter; labelKey: I18nKey }[] = [
+    { id: "all", labelKey: "local.filter.all" },
+    { id: "flashing", labelKey: "local.filter.flashing" },
+    { id: "debug", labelKey: "local.filter.debug" },
+    { id: "shared", labelKey: "local.filter.shared" },
   ];
 
   return (
@@ -132,7 +133,7 @@ export function LocalUsbView(props: { store: AppStore }) {
                 <Text
                   class={`text-xs ${filter() === item().id ? "font-semibold text-primary" : "font-medium text-muted-foreground"}`}
                 >
-                  {item().label}
+                  {s.t(item().labelKey)}
                 </Text>
               </BaseButton>
             )}
@@ -141,7 +142,7 @@ export function LocalUsbView(props: { store: AppStore }) {
 
         <ActionButton
           testID="local-scan-btn"
-          label="Scan USB Bus"
+          label={s.t("action.scanUsb")}
           icon="refresh"
           variant="outline"
           size="sm"
@@ -151,14 +152,14 @@ export function LocalUsbView(props: { store: AppStore }) {
       </View>
 
       {/* Notice when daemon is offline */}
-      <If when={s.nodeState() === "offline" && !s.demoMode()}>
+      <If when={s.nodeState() === "offline"}>
         <Banner
           tone="info"
-          title="Daemon Offline — Local USB Discovery Active"
-          message="Physical devices are read directly from your OS USB topology. Start the TailCable node to lock and share a physical port over your Tailnet."
+          title={s.t("local.offlineBanner.title")}
+          message={s.t("local.offlineBanner.msg")}
           actions={
             <ActionButton
-              label="Start Node"
+              label={s.t("action.startNode")}
               icon="play"
               variant="primary"
               size="sm"
@@ -168,7 +169,7 @@ export function LocalUsbView(props: { store: AppStore }) {
         />
       </If>
 
-      {/* Device Cards Grid / Stack */}
+      {/* Device Cards */}
       <If
         when={filteredDevices().length > 0}
         else={
@@ -176,34 +177,22 @@ export function LocalUsbView(props: { store: AppStore }) {
             icon="usb"
             title={
               s.localDevices().length === 0
-                ? "No Physical USB Devices Detected"
-                : "No Devices Match This Filter"
+                ? s.t("local.empty.noneTitle")
+                : s.t("local.empty.filterTitle")
             }
             description={
               s.localDevices().length === 0
-                ? "Connect an Android phone (ADB / Fastboot / EDL 9008), STM32 DFU board, ESP32 UART bridge, or JTAG probe. TailCable binds the physical USB receptacle including USB2/USB3 companion ports."
-                : "Try switching back to All Devices to inspect every connected USB port."
+                ? s.t("local.empty.noneDesc")
+                : s.t("local.empty.filterDesc")
             }
             actions={
-              <View class="flex-row gap-2">
-                <ActionButton
-                  label="Scan USB Bus"
-                  icon="refresh"
-                  variant="primary"
-                  size="sm"
-                  onPress={() => void s.refreshAll(false)}
-                />
-                <If when={!s.demoMode() && s.localDevices().length === 0}>
-                  <ActionButton
-                    testID="empty-enable-demo-btn"
-                    label="Try Demo Preview"
-                    icon="zap"
-                    variant="outline"
-                    size="sm"
-                    onPress={() => s.setDemoMode(true)}
-                  />
-                </If>
-              </View>
+              <ActionButton
+                label={s.t("action.scanUsb")}
+                icon="refresh"
+                variant="primary"
+                size="sm"
+                onPress={() => void s.refreshAll(false)}
+              />
             }
           />
         }
@@ -213,13 +202,13 @@ export function LocalUsbView(props: { store: AppStore }) {
             {(dev) => {
               const slotId = () => formatSlotId(dev().slot);
               const companions = () => formatCompanions(dev().slot);
-              const modeMeta = () => getModeMeta(dev().device.inferred_mode);
+              const modeMeta = () => getModeMeta(dev().device.inferred_mode, s.locale());
               const speedMeta = () => formatSpeed(dev().device.speed);
               const vidPid = () => formatVidPid(dev().device.vid, dev().device.pid);
               const sharedSlot = () => sharedSlotForDevice(dev());
               const isShared = () => dev().shared || Boolean(sharedSlot());
               const slotState = () =>
-                sharedSlot() ? getSlotStateMeta(sharedSlot()!.state) : null;
+                sharedSlot() ? getSlotStateMeta(sharedSlot()!.state, s.locale()) : null;
 
               return (
                 <View
@@ -229,7 +218,6 @@ export function LocalUsbView(props: { store: AppStore }) {
                   }`}
                 >
                   <View class="flex-row items-start justify-between gap-4">
-                    {/* Left: Device Icon + Identity */}
                     <View class="flex-1 flex-row items-start gap-3">
                       <View
                         class={`h-10 w-10 items-center justify-center rounded-xl ${
@@ -246,7 +234,7 @@ export function LocalUsbView(props: { store: AppStore }) {
                       <View class="flex-1 gap-1.5">
                         <View class="flex-row flex-wrap items-center gap-2">
                           <Text class="text-sm font-semibold text-card-foreground">
-                            {formatDeviceName(dev().device)}
+                            {formatDeviceName(dev().device, s.locale())}
                           </Text>
                           <Badge label={modeMeta().label} tone={modeMeta().tone} />
                           <If when={slotState()}>
@@ -256,13 +244,18 @@ export function LocalUsbView(props: { store: AppStore }) {
                           </If>
                         </View>
 
-                        {/* Hardware Metadata Pills */}
                         <View class="flex-row flex-wrap items-center gap-2">
                           <Badge label={`VID:PID ${vidPid()}`} tone="neutral" mono />
-                          <Badge label={`Slot ${slotId()}`} tone="info" mono />
+                          <Badge
+                            label={s.t("topo.card.slot", { slot: slotId() })}
+                            tone="info"
+                            mono
+                          />
                           <If when={companions().length > 0}>
                             <Badge
-                              label={`USB2/3 Companion ${companions().join(", ")}`}
+                              label={s.t("topo.card.companion", {
+                                ports: companions().join(", "),
+                              })}
                               tone="success"
                               mono
                             />
@@ -279,18 +272,17 @@ export function LocalUsbView(props: { store: AppStore }) {
                       </View>
                     </View>
 
-                    {/* Right: Primary Share / Unshare CTA */}
                     <View class="flex-row items-center gap-2">
                       <If
                         when={isShared()}
                         else={
                           <ActionButton
                             testID={`share-btn-${slotId()}`}
-                            label="Share Port (锁定物理口)"
+                            label={s.t("local.btn.sharePort")}
                             icon="lock"
                             variant="primary"
                             size="sm"
-                            disabled={s.nodeState() !== "online" && !s.demoMode()}
+                            disabled={s.nodeState() !== "online"}
                             busy={s.busyAction() === `share:${slotId()}`}
                             onPress={() => openShareModal(dev())}
                           />
@@ -298,7 +290,7 @@ export function LocalUsbView(props: { store: AppStore }) {
                       >
                         <ActionButton
                           testID={`unshare-btn-${slotId()}`}
-                          label="Unshare"
+                          label={s.t("local.btn.unshare")}
                           icon="unplug"
                           variant="outline"
                           size="sm"
@@ -318,10 +310,13 @@ export function LocalUsbView(props: { store: AppStore }) {
                         <View class="flex-row flex-wrap items-center gap-2">
                           <Icon name="lock" size={13} color="info-text" />
                           <Text class="text-xs font-medium text-foreground">
-                            Port-Sticky Locked
+                            {s.t("local.policy.locked")}
                           </Text>
                           <Text class="text-xs text-muted-foreground">
-                            {slot().policy.exclusive ? "· Exclusive Lease" : "· Shared Lease"}
+                            ·{" "}
+                            {slot().policy.exclusive
+                              ? s.t("local.policy.exclusive")
+                              : s.t("local.policy.sharedLease")}
                           </Text>
                           <If
                             when={
@@ -330,23 +325,29 @@ export function LocalUsbView(props: { store: AppStore }) {
                             }
                             else={
                               <Text class="text-xs text-muted-foreground">
-                                · Allow: All Tailnet peers
+                                · {s.t("local.policy.allowAll")}
                               </Text>
                             }
                           >
                             <Text class="text-xs text-muted-foreground">
-                              · Allow:{" "}
-                              {[
-                                ...(slot().policy.allow_peers ?? []),
-                                ...(slot().policy.allow_tags ?? []),
-                              ].join(", ")}
+                              ·{" "}
+                              {s.t("local.policy.allowList", {
+                                list: [
+                                  ...(slot().policy.allow_peers ?? []),
+                                  ...(slot().policy.allow_tags ?? []),
+                                ].join(", "),
+                              })}
                             </Text>
                           </If>
                         </View>
 
                         <If when={slot().active_lease_holder}>
                           {(holder) => (
-                            <Badge label={`Leased by ${holder()}`} tone="success" dot />
+                            <Badge
+                              label={s.t("topo.card.leasedBy", { holder: holder() })}
+                              tone="success"
+                              dot
+                            />
                           )}
                         </If>
                       </View>
@@ -363,24 +364,27 @@ export function LocalUsbView(props: { store: AppStore }) {
       <Modal
         testID="share-port-modal"
         open={Boolean(shareTarget())}
-        title="Share Physical USB Port (Port-Sticky)"
+        title={s.t("local.modal.title")}
         subtitle={
           shareTarget()
-            ? `Lock receptacle ${formatSlotId(shareTarget()!.slot)} (${formatDeviceName(shareTarget()!.device)}) across ADB / Fastboot / EDL / DFU mode reboots.`
+            ? s.t("local.modal.subtitle", {
+                slot: formatSlotId(shareTarget()!.slot),
+                device: formatDeviceName(shareTarget()!.device, s.locale()),
+              })
             : ""
         }
         onClose={() => shareTarget.set(null)}
         footer={
           <View class="flex-row items-center gap-2">
             <ActionButton
-              label="Cancel"
+              label={s.t("action.cancel")}
               variant="ghost"
               size="sm"
               onPress={() => shareTarget.set(null)}
             />
             <ActionButton
               testID="confirm-share-btn"
-              label="Share Port Now"
+              label={s.t("local.modal.confirm")}
               icon="lock"
               variant="primary"
               size="sm"
@@ -389,17 +393,14 @@ export function LocalUsbView(props: { store: AppStore }) {
           </View>
         }
       >
-        {/* Discovered Peers Allowlist Quick-Select */}
         <View class="gap-2">
           <Text class="text-xs font-medium text-foreground">
-            Peer Allowlist (leave empty to allow any authenticated Tailnet peer)
+            {s.t("local.modal.allowPeersLabel")}
           </Text>
           <If
             when={s.peers().length > 0}
             else={
-              <Text class="text-xs text-muted-foreground">
-                No peers discovered yet — type peer hostnames below if you want to restrict access.
-              </Text>
+              <Text class="text-xs text-muted-foreground">{s.t("local.modal.noPeersHint")}</Text>
             }
           >
             <View class="flex-row flex-wrap gap-1.5">
@@ -429,24 +430,24 @@ export function LocalUsbView(props: { store: AppStore }) {
         </View>
 
         <Field
-          label="Additional Allowed Peers (comma-separated)"
+          label={s.t("local.modal.extraPeersLabel")}
           value={customPeersInput()}
-          placeholder="e.g. build-bot-1, flash-workstation"
+          placeholder={s.t("local.modal.extraPeersPlaceholder")}
           mono
           onChange={(v) => customPeersInput.set(v)}
         />
 
         <Field
-          label="Allowed Tailscale ACL Tags (comma-separated)"
+          label={s.t("local.modal.allowTagsLabel")}
           value={allowTagsInput()}
-          placeholder="e.g. tag:flasher, tag:ci"
+          placeholder={s.t("local.modal.allowTagsPlaceholder")}
           mono
           onChange={(v) => allowTagsInput.set(v)}
         />
 
         <SwitchControl
-          label="Exclusive Slot Lease"
-          description="Prevent concurrent clients from interrupting an active firmware flash"
+          label={s.t("local.modal.exclusiveLabel")}
+          description={s.t("local.modal.exclusiveDesc")}
           checked={exclusiveLease()}
           onChange={(checked) => exclusiveLease.set(checked)}
         />

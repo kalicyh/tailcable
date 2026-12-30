@@ -1,6 +1,7 @@
 import { platform, Scroll, signal, Text, View } from "nsh";
 import process from "process";
-import { extractRemediationCommand, formatDoctorTitle } from "../lib/format";
+import { extractRemediationCommand, formatDoctorTitle, formatOsLabel } from "../lib/format";
+import type { I18nKey } from "../lib/i18n";
 import type { AppStore } from "../lib/store";
 import type { BadgeTone, DoctorStatus } from "../lib/types";
 import { Badge } from "../ui/Badge";
@@ -42,39 +43,39 @@ function statusVisual(status: DoctorStatus): {
 
 interface QuickDriverItem {
   id: string;
-  os: string;
-  name: string;
-  role: string;
+  osKey: I18nKey;
+  nameKey: I18nKey;
+  roleKey: I18nKey;
   command: string;
 }
 
 const DRIVER_CHEATSHEET: QuickDriverItem[] = [
   {
     id: "usbip-win2",
-    os: "Windows · Client B",
-    name: "usbip-win2 (Signed VHCI Driver)",
-    role: "Required on Windows flashing clients to attach remote ADB / Fastboot / EDL USB devices natively.",
+    osKey: "doctor.ref.winClient.os",
+    nameKey: "doctor.ref.winClient.name",
+    roleKey: "doctor.ref.winClient.role",
     command: "winget install --exact vadimgrn.usbip-win2",
   },
   {
     id: "usbipd-win",
-    os: "Windows · Host A",
-    name: "usbipd-win (Host USB Capture)",
-    role: "Optional on Windows hosts to bind non-WinUSB vendor devices cleanly for USB/IP export.",
+    osKey: "doctor.ref.winHost.os",
+    nameKey: "doctor.ref.winHost.name",
+    roleKey: "doctor.ref.winHost.role",
     command: "winget install --exact dorssel.usbipd-win",
   },
   {
     id: "vhci-hcd",
-    os: "Linux · Client B",
-    name: "vhci_hcd (Kernel Virtual USB)",
-    role: "Loads the upstream Linux kernel USB/IP virtual host controller for zero-overhead client attach.",
+    osKey: "doctor.ref.linuxClient.os",
+    nameKey: "doctor.ref.linuxClient.name",
+    roleKey: "doctor.ref.linuxClient.role",
     command: "sudo modprobe vhci-hcd",
   },
   {
     id: "vfkit",
-    os: "macOS · Client B",
-    name: "vfkit (Apple Virtualization Micro-VM)",
-    role: "Enables full Fastboot / EDL 9008 / DFU client flashing on macOS alongside native UART & ADB fast-path.",
+    osKey: "doctor.ref.macosClient.os",
+    nameKey: "doctor.ref.macosClient.name",
+    roleKey: "doctor.ref.macosClient.role",
     command: "brew install vfkit",
   },
 ];
@@ -88,7 +89,7 @@ export function DoctorView(props: { store: AppStore }) {
   const failCount = () => s.doctorReports().filter((r) => r.status === "fail").length;
 
   async function copyCommand(key: string, cmd: string) {
-    await s.copyText(cmd, `Copied command: ${cmd}`);
+    await s.copyText(cmd, s.t("toast.copiedCmd", { cmd }));
     copiedKey.set(key);
     setTimeout(() => {
       if (copiedKey() === key) copiedKey.set(null);
@@ -99,8 +100,11 @@ export function DoctorView(props: { store: AppStore }) {
     <Scroll class="flex-1" contentClass="p-6 gap-5">
       {/* Summary Header Card */}
       <Card
-        title="System & Driver Readiness"
-        subtitle={`Host platform: ${platform.os} (${process.arch}) · Live output from \`tailcable --json doctor\``}
+        title={s.t("doctor.header.title")}
+        subtitle={s.t("doctor.header.sub", {
+          os: formatOsLabel(platform.os),
+          arch: process.arch,
+        })}
         right={
           <View class="flex-row items-center gap-2">
             <Badge label={`${okCount()} OK`} tone="success" />
@@ -112,7 +116,7 @@ export function DoctorView(props: { store: AppStore }) {
             </If>
             <ActionButton
               testID="doctor-rerun-btn"
-              label="Re-run Checks"
+              label={s.t("doctor.rerun")}
               icon="refresh"
               variant="primary"
               size="sm"
@@ -122,11 +126,7 @@ export function DoctorView(props: { store: AppStore }) {
           </View>
         }
       >
-        <Text class="text-xs leading-5 text-muted-foreground">
-          TailCable uses native OS USB topology on Host A and platform virtual USB drivers on
-          Client B (`usbip-win2` on Windows, `vhci_hcd` on Linux, and `vfkit` Micro-VM or zero-VM
-          UART/ADB fast-path on macOS).
-        </Text>
+        <Text class="text-xs leading-5 text-muted-foreground">{s.t("doctor.intro")}</Text>
       </Card>
 
       {/* Diagnostic Check Cards */}
@@ -135,11 +135,11 @@ export function DoctorView(props: { store: AppStore }) {
         else={
           <EmptyState
             icon="shield-check"
-            title="No Diagnostic Results Yet"
-            description="Run `tailcable doctor` to verify USB permissions, virtual host controller drivers, and flashing readiness on this machine."
+            title={s.t("doctor.empty.title")}
+            description={s.t("doctor.empty.desc")}
             actions={
               <ActionButton
-                label="Run Diagnostics"
+                label={s.t("doctor.empty.run")}
                 icon="shield-check"
                 variant="primary"
                 size="sm"
@@ -169,7 +169,7 @@ export function DoctorView(props: { store: AppStore }) {
                       <View class="flex-1 gap-1">
                         <View class="flex-row flex-wrap items-center gap-2">
                           <Text class="text-sm font-semibold text-card-foreground">
-                            {formatDoctorTitle(report())}
+                            {formatDoctorTitle(report(), s.locale())}
                           </Text>
                           <Badge label={vis().label} tone={vis().tone} mono />
                           <Text class="font-mono text-[11px] text-muted-foreground">
@@ -190,14 +190,12 @@ export function DoctorView(props: { store: AppStore }) {
                         <If when={cmd()}>
                           {(commandText) => (
                             <View class="flex-row items-center justify-between gap-2 rounded-lg border border-border bg-background px-3 py-2">
-                              <Text
-                                class="flex-1 select-text font-mono text-xs text-foreground"
-                              >
+                              <Text class="flex-1 select-text font-mono text-xs text-foreground">
                                 {commandText()}
                               </Text>
                               <ActionButton
                                 testID={`copy-fix-${report().name}`}
-                                label={isCopied() ? "Copied!" : "Copy Fix"}
+                                label={isCopied() ? s.t("action.copied") : s.t("action.copyFix")}
                                 icon={isCopied() ? "check-circle" : "copy"}
                                 variant={isCopied() ? "success" : "outline"}
                                 size="sm"
@@ -217,10 +215,7 @@ export function DoctorView(props: { store: AppStore }) {
       </If>
 
       {/* Cross-Platform Driver Quick Reference */}
-      <Card
-        title="Cross-Platform Driver Quick Reference"
-        subtitle="One-click copyable commands for Windows, Linux, and macOS hosts & flashing clients"
-      >
+      <Card title={s.t("doctor.ref.title")} subtitle={s.t("doctor.ref.sub")}>
         <View class="gap-2.5">
           <Each of={DRIVER_CHEATSHEET} key={(item) => item.id}>
             {(item) => {
@@ -229,17 +224,21 @@ export function DoctorView(props: { store: AppStore }) {
                 <View class="flex-row items-center justify-between gap-4 rounded-xl border border-border bg-surface-subtle px-3.5 py-3">
                   <View class="flex-1 gap-1">
                     <View class="flex-row items-center gap-2">
-                      <Text class="text-xs font-semibold text-foreground">{item().name}</Text>
-                      <Badge label={item().os} tone="neutral" />
+                      <Text class="text-xs font-semibold text-foreground">
+                        {s.t(item().nameKey)}
+                      </Text>
+                      <Badge label={s.t(item().osKey)} tone="neutral" />
                     </View>
-                    <Text class="text-[11px] leading-4 text-muted-foreground">{item().role}</Text>
+                    <Text class="text-[11px] leading-4 text-muted-foreground">
+                      {s.t(item().roleKey)}
+                    </Text>
                     <Text class="select-text font-mono text-[11px] text-primary">
                       {item().command}
                     </Text>
                   </View>
                   <ActionButton
                     testID={`copy-ref-${item().id}`}
-                    label={isCopied() ? "Copied!" : "Copy"}
+                    label={isCopied() ? s.t("action.copied") : s.t("action.copy")}
                     icon={isCopied() ? "check-circle" : "copy"}
                     variant={isCopied() ? "success" : "outline"}
                     size="sm"

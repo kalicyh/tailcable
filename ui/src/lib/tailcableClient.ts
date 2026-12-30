@@ -26,6 +26,7 @@ export interface DaemonCallbacks {
 export interface TailCableBridge {
   getResolvedBinary(): string | null;
   setCustomBinaryPath(path: string): void;
+  setIpcEndpoint(endpoint: string): void;
   doctor(): Promise<DoctorReport[]>;
   listLocal(): Promise<LocalUsbDeviceInfo[]>;
   status(): Promise<StatusPayload | null>;
@@ -127,7 +128,6 @@ function tryParseJson<T>(raw: string): T | null {
   try {
     return JSON.parse(trimmed) as T;
   } catch {
-    // Handle multi-line output where log lines precede the JSON object/array.
     const startObj = trimmed.indexOf("{");
     const startArr = trimmed.indexOf("[");
     let start = -1;
@@ -144,8 +144,17 @@ function tryParseJson<T>(raw: string): T | null {
   }
 }
 
+function parseValidPort(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+  return String(n);
+}
+
 export class ProcessTailCableBridge implements TailCableBridge {
   private customPath = "";
+  private ipcEndpoint = "";
   private resolvedBin: string | null = null;
   private activeChild: ChildProcess | null = null;
 
@@ -161,10 +170,23 @@ export class ProcessTailCableBridge implements TailCableBridge {
     }
   }
 
+  setIpcEndpoint(endpoint: string): void {
+    this.ipcEndpoint = endpoint.trim();
+  }
+
+  private withGlobalArgs(args: string[]): string[] {
+    if (this.ipcEndpoint) {
+      return ["--ipc", this.ipcEndpoint, ...args];
+    }
+    return args;
+  }
+
   private async exec(args: string[], timeoutMs = 15_000): Promise<ExecResult> {
+    const fullArgs = this.withGlobalArgs(args);
+
     if (this.resolvedBin) {
       try {
-        const res = await process.run(this.resolvedBin, args, { timeoutMs });
+        const res = await process.run(this.resolvedBin, fullArgs, { timeoutMs });
         return {
           code: res.code ?? null,
           signal: res.signal ?? null,
@@ -183,7 +205,7 @@ export class ProcessTailCableBridge implements TailCableBridge {
 
     for (const candidate of candidates) {
       try {
-        const res = await process.run(candidate.command, args, { timeoutMs });
+        const res = await process.run(candidate.command, fullArgs, { timeoutMs });
         this.resolvedBin = candidate.command;
         return {
           code: res.code ?? null,
@@ -195,14 +217,12 @@ export class ProcessTailCableBridge implements TailCableBridge {
         lastError = err;
         if (isAccessDeniedError(err)) {
           deniedCount += 1;
-          // Never mask a sandbox denial on a user-supplied customPath/TAILCABLE_BIN as "not found".
           if (candidate.explicit) {
             throw new Error(
               `Permission denied executing '${candidate.command}' (ERR_ACCESS_DENIED). ` +
                 `Grant it in nsh.json capabilities.process.execute or clear the custom CLI path to use bundled tailcable.`,
             );
           }
-          // Auto-probed asset:/ or fallback candidates may be denied in dev/headless hosts; try next candidate.
           continue;
         }
         if (!isNotFoundError(err)) {
@@ -221,14 +241,12 @@ export class ProcessTailCableBridge implements TailCableBridge {
 
     throw new Error(
       `Could not find 'tailcable' CLI binary (tried ${triedNames}). ` +
-        `Place tailcable in PATH or set its path in Node Settings.` +
+        `Place tailcable in PATH or set its path in Settings.` +
         (lastError instanceof Error ? ` (${lastError.message})` : ""),
     );
   }
 
   async doctor(): Promise<DoctorReport[]> {
-    // Note: `tailcable --json doctor` exits with code 1 when any check has status="fail",
-    // while still emitting the full JSON DoctorReport[] array on stdout.
     const res = await this.exec(["--json", "doctor"], 12_000);
     const parsed = tryParseJson<DoctorReport[]>(res.stdout);
     if (Array.isArray(parsed)) {
@@ -377,13 +395,12 @@ export class ProcessTailCableBridge implements TailCableBridge {
       this.activeChild = null;
     }
 
-    // Ensure binary is resolved first (using fast `--version` probe if needed).
     if (!this.resolvedBin) {
       await this.exec(["--version"], 5_000);
     }
     const bin = this.resolvedBin ?? "tailcable";
 
-    const args = ["--json", "up"];
+    const args = this.withGlobalArgs(["--json", "up"]);
     if (cfg.hostname.trim()) {
       args.push("--hostname", cfg.hostname.trim());
     }
@@ -398,6 +415,14 @@ export class ProcessTailCableBridge implements TailCableBridge {
     }
     if (cfg.noVhci) {
       args.push("--no-vhci");
+    }
+    const controlPort = parseValidPort(cfg.controlPort);
+    if (controlPort && controlPort !== "32410") {
+      args.push("--control-port", controlPort);
+    }
+    const dataPort = parseValidPort(cfg.dataPort);
+    if (dataPort && dataPort !== "32400") {
+      args.push("--data-port", dataPort);
     }
 
     const child = process.spawn(bin, args, { lines: true });
@@ -433,7 +458,6 @@ export class ProcessTailCableBridge implements TailCableBridge {
 
     child.on("stderr", (line) => {
       callbacks.onLog(line, "stderr");
-      // Also detect interactive login URLs if printed to stderr logs.
       const url = extractHttpsUrl(line);
       if (url && line.toLowerCase().includes("login")) {
         callbacks.onStartupInfo({
