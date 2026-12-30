@@ -847,9 +847,11 @@ mod tests {
         assert!(args
             .iter()
             .any(|a| a == "virtio-fs,sharedDir=/Users/dev/firmware,mountTag=tailcable-work"));
-        assert!(args.iter().any(|a| {
-            a.starts_with("virtio-vsock,port=32400,socketURL=/tmp/tc-vm/tailcable-vm.vsock,listen")
-        }));
+        let expected_vsock = format!(
+            "virtio-vsock,port=32400,socketURL={},listen",
+            cfg.vsock_socket_path().display()
+        );
+        assert!(args.iter().any(|a| a == &expected_vsock));
         assert!(args.iter().any(|a| a.starts_with(
             "linux,kernel=/tmp/tc-vm/vmlinux-arm64,initrd=/tmp/tc-vm/initramfs-arm64.cpio.gz"
         )));
