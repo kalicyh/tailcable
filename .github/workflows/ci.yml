@@ -10,6 +10,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   windows-x86_64:
     name: Windows x86_64 CLI (MinGW-w64 GNU + Embedded tsnet)
@@ -257,3 +260,219 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings
           cargo test
+
+  prerelease-windows-x86_64:
+    name: Publish Rolling Windows Pre-release (Single-File TailCable.exe)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [windows-x86_64, windows-desktop-ui]
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: true
+
+      - name: Download prebuilt Windows CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: tailcable-windows-x86_64
+          path: prebuilt-cli
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Setup Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts (desktop/src-tauri)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+          key: windows-desktop-ui-msvc
+
+      - name: Build Frontend & Single-File Embedded TailCable.exe
+        shell: pwsh
+        working-directory: desktop
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm install --frozen-lockfile
+          pnpm build
+          $env:TAILCABLE_EMBED_CLI_BIN = (Resolve-Path "..\prebuilt-cli\tailcable.exe").Path
+          Write-Host "Embedding prebuilt CLI into TailCable.exe: $env:TAILCABLE_EMBED_CLI_BIN"
+          cargo build --release --manifest-path src-tauri\Cargo.toml --target x86_64-pc-windows-msvc --features tauri/custom-protocol
+
+      - name: Stage Single-File Windows Pre-release Bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="stage/tailcable-prerelease-windows-x86_64"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE" dist
+
+          cp desktop/src-tauri/target/x86_64-pc-windows-msvc/release/tailcable-desktop.exe "$STAGE/TailCable.exe"
+          cp README.md "$STAGE/README.md"
+
+          cat > "$STAGE/WINDOWS_QUICKSTART.txt" <<'EOF'
+          TailCable — Windows x86_64 Quickstart (Rolling Pre-release)
+          ===========================================================
+
+          TailCable for Windows is a TRUE SINGLE-FILE portable executable: `TailCable.exe`
+          combines the frameless native Tauri v2 Spatial Hardware Desktop GUI with the
+          standalone zero-login LAN & embedded Tailscale `tsnet` backend compiled directly
+          inside — no separate CLI binary, no system Tailscale client, and no runtime DLLs.
+
+          Files included:
+            - TailCable.exe   All-in-one single-file Desktop App (embedded backend)
+            - README.md       Full cross-platform documentation
+
+          1. Launch TailCable (Double-Click)
+             Extract `TailCable.exe` anywhere you like and double-click it:
+               - First-Run SmartScreen  : If Windows Defender SmartScreen appears, click
+                                          "More info" -> "Run anyway" ("更多信息" -> "仍要运行").
+               - Self-Contained Backend : On first launch, TailCable automatically extracts its
+                                          embedded helper to `%LOCALAPPDATA%\TailCable\bin\`.
+               - Auto-Start on Launch   : Local node starts automatically on launch (toggleable
+                                          in Advanced Settings).
+
+          2. Install Windows USB Drivers (One-Time Setup)
+             - Client B (Receiving / Flashing Remote USB Devices on Windows):
+               Install the signed `usbip-win2` UDE virtual USB driver MSI from:
+               https://github.com/vadimgrn/usbip-win2/releases
+             - Host A (Optional — Sharing Non-WinUSB Vendor-Driver Devices from Windows):
+               winget install --exact dorssel.usbipd-win
+          EOF
+
+      - name: Verify PE GUI Header, Embedded Size, Zip Layout & Generate SHA256SUMS-windows.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $stageDir = "stage\tailcable-prerelease-windows-x86_64"
+          $guiExe = "$stageDir\TailCable.exe"
+          $rawCliExe = "prebuilt-cli\tailcable.exe"
+          foreach ($f in @($guiExe, "$stageDir\README.md", "$stageDir\WINDOWS_QUICKSTART.txt", $rawCliExe)) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
+              throw "Missing required pre-release file: $f"
+            }
+          }
+
+          $fs = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $guiExe).Path)
+          try {
+            $br = [System.IO.BinaryReader]::new($fs)
+            if ($br.ReadUInt16() -ne 0x5A4D) {
+              throw "TailCable.exe is missing MZ DOS header"
+            }
+            $null = $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin)
+            $peOffset = $br.ReadUInt32()
+            $null = $fs.Seek($peOffset, [System.IO.SeekOrigin]::Begin)
+            $peSig = $br.ReadBytes(4)
+            if ($peSig.Length -ne 4 -or $peSig[0] -ne 0x50 -or $peSig[1] -ne 0x45 -or $peSig[2] -ne 0x00 -or $peSig[3] -ne 0x00) {
+              throw "TailCable.exe is missing PE\0\0 signature at offset $peOffset"
+            }
+            $null = $fs.Seek($peOffset + 92, [System.IO.SeekOrigin]::Begin)
+            $subsystem = $br.ReadUInt16()
+            if ($subsystem -ne 2) {
+              throw "Expected TailCable.exe PE Subsystem == 2 (IMAGE_SUBSYSTEM_WINDOWS_GUI), got $subsystem"
+            }
+            Write-Host "Verified TailCable.exe PE\0\0 header and Subsystem=$subsystem (IMAGE_SUBSYSTEM_WINDOWS_GUI)"
+          } finally {
+            $fs.Dispose()
+          }
+
+          $guiSize = (Get-Item -LiteralPath $guiExe).Length
+          $cliSize = (Get-Item -LiteralPath $rawCliExe).Length
+          Write-Host ("All-in-one TailCable.exe size: {0} bytes (embedded CLI size: {1} bytes)" -f $guiSize, $cliSize)
+          if ($guiSize -le $cliSize) {
+            throw "Expected all-in-one TailCable.exe ($guiSize bytes) to be larger than prebuilt tailcable.exe ($cliSize bytes) — embedded CLI missing!"
+          }
+
+          $zipPath = "dist\tailcable-prerelease-windows-x86_64.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipFullPath = (Resolve-Path -LiteralPath $zipPath).Path
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipFullPath)
+          try {
+            $entries = [System.Collections.Generic.Dictionary[string, int64]]::new([System.StringComparer]::Ordinal)
+            Write-Host "Zip archive contents ($zipPath):"
+            foreach ($entry in $archive.Entries) {
+              $norm = $entry.FullName -replace '\\', '/'
+              Write-Host ("  {0,-36} {1,12} bytes" -f $norm, $entry.Length)
+              $entries[$norm] = $entry.Length
+            }
+            $expectedEntries = @("TailCable.exe", "README.md", "WINDOWS_QUICKSTART.txt")
+            if ($entries.Count -ne $expectedEntries.Count) {
+              throw "Expected exactly $($expectedEntries.Count) zip entries in $zipPath, found $($entries.Count)!"
+            }
+            foreach ($expected in $expectedEntries) {
+              if (-not $entries.ContainsKey($expected) -or $entries[$expected] -le 0) {
+                throw "Expected non-empty zip entry '$expected' missing or empty in $zipPath!"
+              }
+            }
+            $exeCount = @($entries.Keys | Where-Object { $_ -imatch '\.exe$' }).Count
+            if ($exeCount -ne 1) {
+              throw "Expected exactly 1 .exe entry in $zipPath, found $exeCount!"
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  tailcable-prerelease-windows-x86_64.zip" | Out-File -FilePath "dist\SHA256SUMS-windows.txt" -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath "dist\SHA256SUMS-windows.txt" -Encoding ascii -Append -NoNewline
+          Get-Content "dist\SHA256SUMS-windows.txt"
+
+      - name: Update Rolling prerelease Tag & Generate Notes
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS-windows.txt)
+
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          COMMIT_SUBJECT="$(git log -1 --format=%s)"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+          {
+            printf '## TailCable Rolling Pre-release (`%s`)\n\n' "$SHORT_SHA"
+            printf 'Automated single-file Windows x86_64 pre-release built directly from the latest `main` commit — published immediately without waiting for macOS CI.\n\n'
+            printf -- '- **Commit**: [`%s`](https://github.com/%s/commit/%s) — %s\n' "$SHORT_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$COMMIT_SUBJECT"
+            printf -- '- **Bundle**: `tailcable-prerelease-windows-x86_64.zip` (all-in-one single-file `TailCable.exe` with embedded standalone backend, `README.md`, and `WINDOWS_QUICKSTART.txt`)\n'
+            printf -- '- **Checksums**: `SHA256SUMS-windows.txt`\n'
+            printf -- '- **First-Run Note (Windows)**: Extract `TailCable.exe` anywhere and double-click to launch. If Windows Defender SmartScreen prompts, click **More info -> Run anyway** (`更多信息 -> 仍要运行`).\n'
+          } > dist/PRERELEASE_NOTES.md
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f prerelease "${GITHUB_SHA}"
+          git push -f origin refs/tags/prerelease
+
+      - name: Publish Rolling GitHub Pre-release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: prerelease
+          name: TailCable Pre-release (${{ steps.meta.outputs.short_sha }})
+          draft: false
+          prerelease: true
+          make_latest: "false"
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          body_path: dist/PRERELEASE_NOTES.md
+          files: |
+            dist/tailcable-prerelease-windows-x86_64.zip
+            dist/SHA256SUMS-windows.txt
