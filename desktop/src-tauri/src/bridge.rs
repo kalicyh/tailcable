@@ -2,8 +2,12 @@
 //! argv-only `tokio::process::Command` (never invoking a shell).
 
 use std::ffi::OsString;
+#[cfg(any(tailcable_embedded_cli, test))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(any(tailcable_embedded_cli, test))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +24,16 @@ use tokio::time::timeout;
 const CLI_BIN_NAME: &str = "tailcable.exe";
 #[cfg(not(target_os = "windows"))]
 const CLI_BIN_NAME: &str = "tailcable";
+
+#[cfg(any(tailcable_embedded_cli, test))]
+static EMBEDDED_EXTRACT_LOCK: Mutex<()> = Mutex::new(());
+#[cfg(any(tailcable_embedded_cli, test))]
+static EMBEDDED_EXTRACT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(tailcable_embedded_cli)]
+static EMBEDDED_CLI_BYTES: &[u8] = include_bytes!(env!("TAILCABLE_EMBEDDED_CLI_PATH"));
+#[cfg(tailcable_embedded_cli)]
+const EMBEDDED_CLI_HASH: &str = env!("TAILCABLE_EMBEDDED_CLI_HASH");
 
 pub const EVENT_DAEMON_LOG: &str = "tailcable://daemon-log";
 pub const EVENT_DAEMON_STARTUP: &str = "tailcable://daemon-startup";
@@ -229,20 +243,42 @@ impl BridgeState {
     }
 
     pub fn resolve_binary(&self, app: &AppHandle) -> Result<PathBuf, String> {
+        let current_exe = std::env::current_exe().ok();
+
         let custom = self.current_custom_path();
         if let Some(custom_path) = custom {
-            let path = PathBuf::from(&custom_path);
-            if path.is_file()
-                || (!custom_path.contains(std::path::MAIN_SEPARATOR) && !custom_path.contains('/'))
-            {
-                if let Ok(mut guard) = self.resolved_bin.lock() {
-                    *guard = Some(path.clone());
+            let has_sep =
+                custom_path.contains(std::path::MAIN_SEPARATOR) || custom_path.contains('/');
+            if has_sep {
+                let path = PathBuf::from(&custom_path);
+                if path.is_file() {
+                    if is_same_executable(&path, current_exe.as_deref()) {
+                        return Err(
+                            "Custom tailcable path points to the TailCable desktop GUI itself. Select the CLI binary instead."
+                                .to_string(),
+                        );
+                    }
+                    if let Ok(mut guard) = self.resolved_bin.lock() {
+                        *guard = Some(path.clone());
+                    }
+                    return Ok(path);
                 }
-                return Ok(path);
+                return Err(format!(
+                    "Custom tailcable binary not found at '{custom_path}'. Check the path in Settings."
+                ));
+            } else {
+                // Bare filename (e.g. `tailcable.exe`): resolve explicitly on PATH skipping self-executable
+                // so Windows CreateProcessW never resolves our own app-dir `TailCable.exe`.
+                if let Some(found) = find_in_path(&custom_path, current_exe.as_deref()) {
+                    if let Ok(mut guard) = self.resolved_bin.lock() {
+                        *guard = Some(found.clone());
+                    }
+                    return Ok(found);
+                }
+                return Err(format!(
+                    "Custom tailcable binary '{custom_path}' was not found on PATH (excluding the desktop GUI itself). Enter a full path in Settings."
+                ));
             }
-            return Err(format!(
-                "Custom tailcable binary not found at '{custom_path}'. Check the path in Settings."
-            ));
         }
 
         if let Ok(env_val) = std::env::var("TAILCABLE_BIN") {
@@ -250,6 +286,12 @@ impl BridgeState {
             if !trimmed.is_empty() {
                 let path = PathBuf::from(trimmed);
                 if path.is_file() {
+                    if is_same_executable(&path, current_exe.as_deref()) {
+                        return Err(
+                            "TAILCABLE_BIN points to the TailCable desktop GUI executable itself."
+                                .to_string(),
+                        );
+                    }
                     if let Ok(mut guard) = self.resolved_bin.lock() {
                         *guard = Some(path.clone());
                     }
@@ -263,14 +305,37 @@ impl BridgeState {
 
         if let Ok(guard) = self.resolved_bin.lock() {
             if let Some(cached) = guard.as_ref() {
-                if cached.is_file() || cached == Path::new(CLI_BIN_NAME) {
+                if cached.is_file() && !is_same_executable(cached, current_exe.as_deref()) {
                     return Ok(cached.clone());
                 }
             }
         }
 
-        let exe_dir = std::env::current_exe()
-            .ok()
+        #[cfg(tailcable_embedded_cli)]
+        {
+            let cache_dir = embedded_cli_cache_dir(app);
+            let ext = if cfg!(target_os = "windows") {
+                ".exe"
+            } else {
+                ""
+            };
+            let extracted = ensure_embedded_cli_extracted(
+                &cache_dir,
+                EMBEDDED_CLI_BYTES,
+                EMBEDDED_CLI_HASH,
+                "tailcable",
+                ext,
+            )?;
+            if !is_same_executable(&extracted, current_exe.as_deref()) {
+                if let Ok(mut guard) = self.resolved_bin.lock() {
+                    *guard = Some(extracted.clone());
+                }
+                return Ok(extracted);
+            }
+        }
+
+        let exe_dir = current_exe
+            .as_deref()
             .and_then(|p| p.parent().map(Path::to_path_buf));
         let resource_dir = app.path().resource_dir().ok();
         let manifest_dir = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from);
@@ -282,25 +347,26 @@ impl BridgeState {
             CLI_BIN_NAME,
         );
 
-        for candidate in &candidates {
-            if candidate.is_file() {
-                if let Ok(mut guard) = self.resolved_bin.lock() {
-                    *guard = Some(candidate.clone());
-                }
-                return Ok(candidate.clone());
+        if let Some(candidate) = select_cli_candidate(&candidates, current_exe.as_deref()) {
+            if let Ok(mut guard) = self.resolved_bin.lock() {
+                *guard = Some(candidate.clone());
             }
+            return Ok(candidate);
         }
 
-        // Fall back to PATH resolution.
-        if let Some(found) = find_in_path(CLI_BIN_NAME) {
+        // Fall back to PATH resolution (skipping self-executable on case-insensitive FS).
+        if let Some(found) = find_in_path(CLI_BIN_NAME, current_exe.as_deref()) {
             if let Ok(mut guard) = self.resolved_bin.lock() {
                 *guard = Some(found.clone());
             }
             return Ok(found);
         }
 
-        let fallback = PathBuf::from(CLI_BIN_NAME);
-        Ok(fallback)
+        // Never return bare `CLI_BIN_NAME`: on Windows `CreateProcessW` searches the
+        // application's own directory first, which would self-spawn `TailCable.exe` forever!
+        Err(format!(
+            "Could not find '{CLI_BIN_NAME}' CLI binary (checked bundle/bin directories and PATH, excluding the desktop GUI itself). Re-download the full release package or configure the CLI path in Settings."
+        ))
     }
 
     pub async fn run_cli(
@@ -1256,6 +1322,149 @@ pub fn build_doctor_fix_preview(
     }
 }
 
+#[cfg(tailcable_embedded_cli)]
+fn embedded_cli_cache_dir(app: &AppHandle) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let dir = PathBuf::from(local).join("TailCable").join("bin");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                return dir;
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        let dir = default_writable_workdir().join("bin");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    if let Ok(app_dir) = app.path().app_local_data_dir() {
+        let dir = app_dir.join("bin");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let fallback = std::env::temp_dir().join("TailCable").join("bin");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// Atomically extracts an embedded CLI binary to `<target_dir>/<bin_stem>-<hash><ext>`,
+/// guarded by a process-wide mutex so concurrent startup calls (`status`, `list`, `doctor`)
+/// never race or hit Windows `ERROR_SHARING_VIOLATION`, and cleans up stale versions best-effort.
+#[cfg(any(tailcable_embedded_cli, test))]
+pub fn ensure_embedded_cli_extracted(
+    target_dir: &Path,
+    bytes: &[u8],
+    hash: &str,
+    bin_stem: &str,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    if hash.is_empty()
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Embedded CLI hash is invalid.".to_string());
+    }
+    if bin_stem.is_empty()
+        || bin_stem.contains('/')
+        || bin_stem.contains('\\')
+        || bin_stem.contains("..")
+    {
+        return Err("Embedded CLI binary stem is invalid.".to_string());
+    }
+
+    let _guard = EMBEDDED_EXTRACT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    let final_name = format!("{bin_stem}-{hash}{ext}");
+    let final_path = target_dir.join(&final_name);
+
+    // Fast path: already extracted with matching byte length (0 ms).
+    if let Ok(meta) = std::fs::metadata(&final_path) {
+        if meta.is_file() && meta.len() == bytes.len() as u64 {
+            return Ok(final_path);
+        }
+    }
+
+    std::fs::create_dir_all(target_dir).map_err(|e| {
+        format!(
+            "Failed to create embedded CLI directory '{}': {e}",
+            target_dir.display()
+        )
+    })?;
+
+    let seq = EMBEDDED_EXTRACT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{bin_stem}-{hash}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = target_dir.join(&tmp_name);
+
+    {
+        let mut file = std::fs::File::create(&tmp_path).map_err(|e| {
+            format!(
+                "Failed to create embedded CLI temp file '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+        file.write_all(bytes)
+            .and_then(|()| file.flush())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!(
+                    "Failed to write embedded CLI temp file '{}': {e}",
+                    tmp_path.display()
+                )
+            })?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755));
+    }
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        if let Ok(meta) = std::fs::metadata(&final_path) {
+            if meta.is_file() && meta.len() == bytes.len() as u64 {
+                return Ok(final_path);
+            }
+        }
+        return Err(format!(
+            "Failed to install embedded CLI binary '{}': {rename_err}",
+            final_path.display()
+        ));
+    }
+
+    // Best-effort cleanup of older `<bin_stem>-*<ext>` versions & orphaned temp files.
+    let stale_prefix = format!("{bin_stem}-");
+    if let Ok(entries) = std::fs::read_dir(target_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == final_name {
+                continue;
+            }
+            let is_old_bin =
+                name.starts_with(&stale_prefix) && (ext.is_empty() || name.ends_with(ext));
+            let is_orphan_tmp = name.starts_with(&stale_prefix) && name.contains(".tmp.");
+            if is_old_bin || is_orphan_tmp {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    Ok(final_path)
+}
+
 pub fn build_binary_candidates(
     exe_dir: Option<&Path>,
     resource_dir: Option<&Path>,
@@ -1270,6 +1479,8 @@ pub fn build_binary_candidates(
     };
 
     if let Some(dir) = exe_dir {
+        // Portable layout (Windows `TailCable.exe` + `bin\tailcable.exe` avoiding NTFS case-collision)
+        push(dir.join("bin").join(bin_name));
         push(dir.join(bin_name));
         // Inside macOS .app bundle: Contents/MacOS -> Contents/Resources/bin/tailcable
         if let Some(contents) = dir.parent() {
@@ -1315,11 +1526,72 @@ pub fn build_binary_candidates(
     out
 }
 
-fn find_in_path(bin_name: &str) -> Option<PathBuf> {
+fn paths_equal_with_case(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    if case_insensitive {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when `candidate` refers to the same executable as `current_exe`,
+/// preventing recursive self-spawning on case-insensitive filesystems (Windows NTFS / macOS APFS)
+/// where `TailCable.exe` and `tailcable.exe` in the same folder alias the same file.
+pub fn is_same_executable(candidate: &Path, current_exe: Option<&Path>) -> bool {
+    let Some(cur) = current_exe else {
+        return false;
+    };
+    let case_insensitive = cfg!(any(target_os = "windows", target_os = "macos"));
+
+    if let (Ok(canon_cand), Ok(canon_cur)) =
+        (std::fs::canonicalize(candidate), std::fs::canonicalize(cur))
+    {
+        return paths_equal_with_case(&canon_cand, &canon_cur, case_insensitive);
+    }
+
+    if paths_equal_with_case(candidate, cur, case_insensitive) {
+        return true;
+    }
+
+    if let (Some(c_parent), Some(e_parent), Some(c_name), Some(e_name)) = (
+        candidate.parent(),
+        cur.parent(),
+        candidate.file_name(),
+        cur.file_name(),
+    ) {
+        let same_name = if case_insensitive {
+            c_name
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&e_name.to_string_lossy())
+        } else {
+            c_name == e_name
+        };
+        if same_name {
+            let p_cand = std::fs::canonicalize(c_parent).unwrap_or_else(|_| c_parent.to_path_buf());
+            let p_cur = std::fs::canonicalize(e_parent).unwrap_or_else(|_| e_parent.to_path_buf());
+            return paths_equal_with_case(&p_cand, &p_cur, case_insensitive);
+        }
+    }
+
+    false
+}
+
+pub fn select_cli_candidate(candidates: &[PathBuf], current_exe: Option<&Path>) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .find(|c| c.is_file() && !is_same_executable(c, current_exe))
+        .cloned()
+}
+
+fn find_in_path(bin_name: &str, current_exe: Option<&Path>) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin_name);
-        if candidate.is_file() {
+        if candidate.is_file() && !is_same_executable(&candidate, current_exe) {
             return Some(candidate);
         }
     }
@@ -1690,15 +1962,139 @@ mod tests {
         let res = Path::new("/portable/TailCable");
         let manifest = Path::new("/repo/desktop/src-tauri");
         let cands = build_binary_candidates(Some(exe), Some(res), Some(manifest), "tailcable.exe");
-        // Portable release zip places `tailcable.exe` right next to `TailCable.exe` as first choice.
-        assert_eq!(
-            cands.first(),
-            Some(&PathBuf::from("/portable/TailCable/tailcable.exe"))
-        );
+        // Portable release zip places CLI in `bin/tailcable.exe` first to avoid NTFS collision with `TailCable.exe`.
+        let bin_cli = PathBuf::from("/portable/TailCable/bin/tailcable.exe");
+        let root_cli = PathBuf::from("/portable/TailCable/tailcable.exe");
+        assert_eq!(cands.first(), Some(&bin_cli));
+        let bin_pos = cands.iter().position(|p| p == &bin_cli).unwrap();
+        let root_pos = cands.iter().position(|p| p == &root_cli).unwrap();
+        assert!(bin_pos < root_pos);
         assert!(cands.contains(&PathBuf::from(
             "/portable/TailCable/resources/bin/tailcable.exe"
         )));
-        assert!(cands.contains(&PathBuf::from("/portable/TailCable/bin/tailcable.exe")));
+    }
+
+    #[test]
+    fn is_same_executable_skips_case_variant_self_and_resolves_bin_cli() {
+        let base =
+            std::env::temp_dir().join(format!("tailcable-self-exe-guard-{}", std::process::id()));
+        let bin_dir = base.join("bin");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+
+        let gui_exe = base.join("TailCable.exe");
+        let root_lower = base.join("tailcable.exe");
+        let cli_in_bin = bin_dir.join("tailcable.exe");
+        std::fs::write(&gui_exe, b"gui").expect("write gui stub");
+        std::fs::write(&cli_in_bin, b"cli").expect("write cli stub");
+
+        // Exact self match is always detected across all OSes.
+        assert!(is_same_executable(&gui_exe, Some(&gui_exe)));
+        // Case-insensitive helper detects `TailCable.exe` vs `tailcable.exe` in same dir.
+        assert!(paths_equal_with_case(&root_lower, &gui_exe, true));
+        assert!(!paths_equal_with_case(&cli_in_bin, &gui_exe, true));
+
+        // On Windows/macOS (case-insensitive FS), `root_lower` aliases `gui_exe` and MUST be flagged as same executable.
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert!(is_same_executable(&root_lower, Some(&gui_exe)));
+        }
+        assert!(!is_same_executable(&cli_in_bin, Some(&gui_exe)));
+
+        // Even if `root_lower` appeared ahead of `cli_in_bin`, `select_cli_candidate` skips self-match and selects `bin/tailcable.exe`.
+        let selected = select_cli_candidate(
+            &[gui_exe.clone(), root_lower.clone(), cli_in_bin.clone()],
+            Some(&gui_exe),
+        );
+        assert_eq!(selected, Some(cli_in_bin.clone()));
+
+        // Standard candidate order resolves `bin/tailcable.exe` immediately without self-matching `TailCable.exe`.
+        let cands = build_binary_candidates(Some(&base), Some(&base), None, "tailcable.exe");
+        assert_eq!(
+            select_cli_candidate(&cands, Some(&gui_exe)),
+            Some(cli_in_bin.clone())
+        );
+
+        // If `bin/tailcable.exe` is missing, `select_cli_candidate` MUST return `None`
+        // (never falling back to self-matching `TailCable.exe`).
+        std::fs::remove_file(&cli_in_bin).expect("remove bin cli");
+        assert_eq!(select_cli_candidate(&cands, Some(&gui_exe)), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn embedded_cli_extraction_handles_fresh_reuse_cleanup_and_concurrency() {
+        let base =
+            std::env::temp_dir().join(format!("tailcable-embed-extract-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("create temp dir");
+
+        // Unrelated file in cache dir must never be deleted by stale cleanup.
+        let keep_file = base.join("keep-note.txt");
+        std::fs::write(&keep_file, b"keep").expect("write keep file");
+        let orphan_tmp = base.join("tailcable-oldhash.tmp.1.0");
+        std::fs::write(&orphan_tmp, b"orphan").expect("write orphan tmp");
+
+        // 1. Fresh extraction
+        let payload_v1 = b"MZ-tailcable-cli-v1-bytes";
+        let path_v1 =
+            ensure_embedded_cli_extracted(&base, payload_v1, "aaaa1111", "tailcable", ".exe")
+                .expect("extract v1");
+        assert_eq!(path_v1, base.join("tailcable-aaaa1111.exe"));
+        assert_eq!(std::fs::read(&path_v1).unwrap(), payload_v1);
+        assert!(!orphan_tmp.exists());
+        assert!(keep_file.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path_v1).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0);
+        }
+
+        // 2. Idempotent reuse
+        let path_v1_again =
+            ensure_embedded_cli_extracted(&base, payload_v1, "aaaa1111", "tailcable", ".exe")
+                .expect("reuse v1");
+        assert_eq!(path_v1_again, path_v1);
+
+        // 3. Version upgrade cleans up stale hash file
+        let payload_v2 = b"MZ-tailcable-cli-v2-longer-bytes";
+        let path_v2 =
+            ensure_embedded_cli_extracted(&base, payload_v2, "bbbb2222", "tailcable", ".exe")
+                .expect("extract v2");
+        assert_eq!(path_v2, base.join("tailcable-bbbb2222.exe"));
+        assert_eq!(std::fs::read(&path_v2).unwrap(), payload_v2);
+        assert!(
+            !path_v1.exists(),
+            "stale embedded binary should be cleaned up"
+        );
+        assert!(keep_file.exists(), "unrelated files must remain untouched");
+
+        // 4. Concurrent multi-thread extraction into a fresh directory
+        let conc_dir = base.join("concurrent");
+        let payload_v3 = b"MZ-tailcable-cli-v3-concurrent-payload";
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dir = conc_dir.clone();
+                std::thread::spawn(move || {
+                    ensure_embedded_cli_extracted(&dir, payload_v3, "cccc3333", "tailcable", ".exe")
+                })
+            })
+            .collect();
+        let expected = conc_dir.join("tailcable-cccc3333.exe");
+        for h in handles {
+            let res = h.join().expect("thread panicked").expect("extract ok");
+            assert_eq!(res, expected);
+        }
+        assert_eq!(std::fs::read(&expected).unwrap(), payload_v3);
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&conc_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

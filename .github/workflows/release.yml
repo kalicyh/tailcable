@@ -143,7 +143,7 @@ jobs:
           echo "$DOCTOR_JSON" | grep -q '"windows.host.usbipd_win"'
           echo "$DOCTOR_JSON" | grep -q '"windows.client.usbip_win2"'
 
-      - name: Build Tauri v2 Desktop App (TailCable.exe via MSVC)
+      - name: Build Tauri v2 Desktop App (All-in-One Single-File TailCable.exe via MSVC)
         shell: pwsh
         working-directory: desktop
         run: |
@@ -153,40 +153,47 @@ jobs:
           pnpm typecheck
           pnpm test
           pnpm build
+          $env:TAILCABLE_EMBED_CLI_BIN = (Resolve-Path "..\target\x86_64-pc-windows-gnu\release\tailcable.exe").Path
+          Write-Host "Embedding standalone CLI into TailCable.exe: $env:TAILCABLE_EMBED_CLI_BIN"
           cargo build --release --manifest-path src-tauri\Cargo.toml --target x86_64-pc-windows-msvc --features tauri/custom-protocol
 
-      - name: Stage Unified Windows Portable Bundle (TailCable.exe + tailcable.exe + Docs)
+      - name: Stage Single-File Windows Portable Bundle (TailCable.exe + Docs)
         shell: bash
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           STAGE="stage/tailcable-${TAG}-windows-x86_64"
+          rm -rf "$STAGE"
           mkdir -p "$STAGE" dist
 
           cp desktop/src-tauri/target/x86_64-pc-windows-msvc/release/tailcable-desktop.exe "$STAGE/TailCable.exe"
-          cp target/x86_64-pc-windows-gnu/release/tailcable.exe "$STAGE/tailcable.exe"
           cp README.md "$STAGE/README.md"
 
           cat > "$STAGE/WINDOWS_QUICKSTART.txt" <<'EOF'
           TailCable — Windows x86_64 Quickstart
           ======================================
 
-          This portable bundle contains BOTH the Tauri v2 Spatial Hardware Desktop GUI
-          and the standalone single-file CLI with zero-login LAN pairing and embedded
-          Tailscale `tsnet` — no system Tailscale client or PATH setup required.
+          TailCable for Windows is a TRUE SINGLE-FILE portable executable: `TailCable.exe`
+          combines the native Tauri v2 Spatial Hardware Desktop GUI with the standalone
+          zero-login LAN & embedded Tailscale `tsnet` backend compiled directly inside —
+          no separate CLI binary, no system Tailscale client, and no runtime DLLs required.
 
           Files included:
-            - TailCable.exe   Double-click Tauri v2 Desktop GUI (recommended)
-            - tailcable.exe   Standalone single-file CLI for PowerShell / CMD
+            - TailCable.exe   All-in-one single-file Desktop App (embedded backend)
             - README.md       Full cross-platform documentation
 
-          1. Launch the Desktop GUI (Recommended)
-             Extract the zip archive (keep `TailCable.exe` and `tailcable.exe` in the
-             same folder) and double-click `TailCable.exe`:
+          1. Launch TailCable (Double-Click)
+             Extract `TailCable.exe` anywhere you like and double-click it:
+               - First-Run SmartScreen  : If Windows Defender SmartScreen appears, click
+                                          "More info" -> "Run anyway" ("更多信息" -> "仍要运行").
+               - Self-Contained Backend : On first launch, TailCable automatically extracts its
+                                          embedded helper to `%LOCALAPPDATA%\TailCable\bin\`.
+               - Auto-Start on Launch   : Local node starts automatically on launch (toggleable
+                                          in Advanced Settings).
                - Zero-Login LAN Pairing : Auto-discovers nearby Windows/macOS/Linux peers
-                                          on the same Wi-Fi/Ethernet for 1-click pairing
-               - Spatial Hardware Tree  : Drag local or remote USB devices directly between hosts
-               - Role-Split Doctor      : Clearly separates Host Share vs Client Receive drivers
+                                          on the same Wi-Fi/Ethernet for 1-click pairing.
+               - Spatial Hardware Tree  : Drag local or remote USB devices directly between hosts.
+               - Support Matrix         : View cross-platform capabilities and local driver status.
 
           2. Install Windows USB Drivers (One-Time Setup)
              - Client B (Receiving / Flashing Remote USB Devices on Windows):
@@ -198,19 +205,6 @@ jobs:
                Install `usbipd-win` via winget:
                  winget install --exact dorssel.usbipd-win
                (WinUSB devices can be captured natively by TailCable without usbipd-win.)
-
-          3. CLI Quick Reference (PowerShell / CMD)
-             .\tailcable.exe doctor
-             .\tailcable.exe up --mode lan        # zero-login local Gigabit LAN
-             .\tailcable.exe up --mode hybrid     # LAN + Tailscale / Headscale
-             .\tailcable.exe lan discover
-             .\tailcable.exe lan request <peer>
-             .\tailcable.exe list
-             .\tailcable.exe share --port 1-2.3 --allow dev-macbook
-             .\tailcable.exe remote list lab-host-a
-             .\tailcable.exe attach lab-host-a/1-2.3 --sticky
-             .\tailcable.exe detach lab-host-a/1-2.3
-             .\tailcable.exe down
           EOF
 
       - name: Verify Bundle Layout, Create Zip Archive & SHA256SUMS-windows.txt
@@ -218,23 +212,71 @@ jobs:
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
           $tag = $env:TAG
           $stageDir = "stage\tailcable-$tag-windows-x86_64"
+          $guiExe = "$stageDir\TailCable.exe"
+          $rawCliExe = "target\x86_64-pc-windows-gnu\release\tailcable.exe"
           $required = @(
-            "$stageDir\TailCable.exe",
-            "$stageDir\tailcable.exe",
+            $guiExe,
             "$stageDir\README.md",
             "$stageDir\WINDOWS_QUICKSTART.txt"
           )
           foreach ($f in $required) {
-            if (-not (Test-Path $f)) {
+            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
               throw "Missing required release bundle file: $f"
             }
           }
 
+          $objdump = Join-Path $env:MINGW_BIN "objdump.exe"
+          $guiPeInfo = (& $objdump -p $guiExe | Out-String)
+          if ($guiPeInfo -notmatch "Subsystem\s+00000002\b") {
+            $subsystemLine = ($guiPeInfo -split "`r?`n" | Where-Object { $_ -match "Subsystem" }) -join "`n"
+            throw "Expected TailCable.exe to be a Windows GUI PE (Subsystem 00000002), got:`n$subsystemLine"
+          }
+          Write-Host "Verified TailCable.exe PE Subsystem: 00000002 (Windows GUI)"
+
+          $guiSize = (Get-Item -LiteralPath $guiExe).Length
+          $cliSize = (Get-Item -LiteralPath $rawCliExe).Length
+          Write-Host ("All-in-one TailCable.exe size: {0} bytes (embedded CLI size: {1} bytes)" -f $guiSize, $cliSize)
+          if ($guiSize -le $cliSize) {
+            throw "Expected all-in-one TailCable.exe ($guiSize bytes) to be larger than raw tailcable.exe ($cliSize bytes) — embedded CLI missing!"
+          }
+
           $zipPath = "dist\tailcable-$tag-windows-x86_64.zip"
           Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
-          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipFullPath = (Resolve-Path -LiteralPath $zipPath).Path
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipFullPath)
+          try {
+            $entries = [System.Collections.Generic.Dictionary[string, int64]]::new([System.StringComparer]::Ordinal)
+            Write-Host "Zip archive contents ($zipPath):"
+            foreach ($entry in $archive.Entries) {
+              $norm = $entry.FullName -replace '\\', '/'
+              Write-Host ("  {0,-36} {1,12} bytes" -f $norm, $entry.Length)
+              $entries[$norm] = $entry.Length
+            }
+            $expectedEntries = @("TailCable.exe", "README.md", "WINDOWS_QUICKSTART.txt")
+            if ($entries.Count -ne $expectedEntries.Count) {
+              throw "Expected exactly $($expectedEntries.Count) zip entries in $zipPath, found $($entries.Count)!"
+            }
+            foreach ($expected in $expectedEntries) {
+              if (-not $entries.ContainsKey($expected) -or $entries[$expected] -le 0) {
+                throw "Expected non-empty zip entry '$expected' missing or empty in $zipPath!"
+              }
+            }
+            $exeCount = @($entries.Keys | Where-Object { $_ -imatch '\.exe$' }).Count
+            if ($exeCount -ne 1) {
+              throw "Expected exactly 1 .exe entry in $zipPath, found $exeCount!"
+            }
+          } finally {
+            $archive.Dispose()
+          }
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
           "$hash  tailcable-$tag-windows-x86_64.zip" | Out-File -FilePath "dist\SHA256SUMS-windows.txt" -Encoding ascii -NoNewline
           "`n" | Out-File -FilePath "dist\SHA256SUMS-windows.txt" -Encoding ascii -Append -NoNewline
           Get-Content "dist\SHA256SUMS-windows.txt"
@@ -392,9 +434,11 @@ jobs:
 
             ### macOS Apple Silicon (`tailcable-${{ needs.build-windows-x86_64.outputs.tag }}-macos-arm64.zip`)
             - **`TailCable.app`**: All-in-one signed native macOS Desktop App bundling the `tailcable` CLI **and** an offline ARM64 Linux 6.12 `vfkit` Micro-VM (`vhci-hcd`, `adb`, `fastboot`, `dfu-util`, `usbip`) — **zero Docker and zero Homebrew required**.
+            - **First-Run Note (macOS)**: Move `TailCable.app` to `/Applications`. Because the release build is ad-hoc signed, clear the download quarantine flag once if macOS Gatekeeper blocks launch: `xattr -cr /Applications/TailCable.app`.
 
             ### Windows x86_64 (`tailcable-${{ needs.build-windows-x86_64.outputs.tag }}-windows-x86_64.zip`)
-            - **Standalone Portable Bundle**: Self-contained zip with **`TailCable.exe`** (native Tauri v2 Desktop GUI, auto-discovers sibling `tailcable.exe`), **`tailcable.exe`** (statically linked single-file CLI with embedded Tailscale `tsnet` and zero MinGW/Go runtime DLL dependencies), **`WINDOWS_QUICKSTART.txt`**, and **`README.md`** (`usbip-win2` UDE client / optional `usbipd-win` host).
+            - **All-in-One Single-File `TailCable.exe`**: Native Tauri v2 Desktop GUI with the statically linked zero-login LAN & embedded Tailscale `tsnet` backend compiled directly inside (auto-extracts on first launch to `%LOCALAPPDATA%\TailCable\bin\` — zero companion `.exe` files and zero MinGW/Go runtime DLLs!), accompanied by **`WINDOWS_QUICKSTART.txt`** and **`README.md`** (`usbip-win2` UDE client / optional `usbipd-win` host).
+            - **First-Run Note (Windows)**: Extract `TailCable.exe` anywhere and double-click to launch. If Windows Defender SmartScreen prompts, click **More info -> Run anyway** (`更多信息 -> 仍要运行`).
           files: |
             dist/tailcable-*-windows-x86_64.zip
             dist/tailcable-*-macos-arm64.zip
