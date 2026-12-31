@@ -1525,28 +1525,31 @@ fn build_topology_cache(
 }
 
 fn synthesize_device_identity(info: &nusb::DeviceInfo) -> (u32, u32, String, String) {
-    let bus_str = info.bus_id();
-    let busnum = bus_str.parse::<u32>().unwrap_or_else(|_| {
-        // Stable non-zero busnum on macOS/Windows where bus_id may be hex/PCI string.
-        let mut hash = 1u32;
-        for b in bus_str.as_bytes() {
-            hash = hash.wrapping_mul(31).wrapping_add(*b as u32);
-        }
-        (hash % 254) + 1
-    });
-    let devnum = u32::from(info.device_address());
-    let chain = info
-        .port_chain()
+    synthesize_device_identity_from_parts(info.bus_id(), info.port_chain(), info.device_address())
+}
+
+fn synthesize_device_identity_from_parts(
+    raw_bus_id: &str,
+    port_chain: &[u8],
+    device_address: u8,
+) -> (u32, u32, String, String) {
+    let norm_bus = tailcable_proto::normalize_bus_id(raw_bus_id);
+    let busnum = norm_bus
+        .parse::<u32>()
+        .or_else(|_| u32::from_str_radix(&norm_bus, 16))
+        .unwrap_or(1);
+    let devnum = u32::from(device_address);
+    let chain = port_chain
         .iter()
         .map(u8::to_string)
         .collect::<Vec<_>>()
         .join(".");
     let busid = if chain.is_empty() {
-        format!("{busnum}-{devnum}")
+        format!("{norm_bus}-{devnum}")
     } else {
-        format!("{busnum}-{chain}")
+        format!("{norm_bus}-{chain}")
     };
-    let path = format!("/tailcable/usb/{bus_str}/{busid}");
+    let path = format!("/tailcable/usb/{norm_bus}/{busid}");
     (busnum, devnum, busid, path)
 }
 
@@ -1938,5 +1941,34 @@ mod tests {
         let err = map_control_transfer_error(TransferError::Cancelled, &cancelled);
         assert_eq!(err, UsbTransferError::Cancelled);
         assert_eq!(err.to_urb_status(), urb_status::ECONNRESET);
+    }
+
+    #[test]
+    fn test_synthesize_device_identity_normalizes_windows_pnp_and_preserves_unix() {
+        // Windows PnP bus_id is normalized into 100..=9999, producing a USB/IP-safe busid <= 31B.
+        let raw_win = "PCIROOT(0)#PCI(1400)#USBROOT(0)";
+        let (busnum, devnum, busid, path) =
+            synthesize_device_identity_from_parts(raw_win, &[5, 1], 12);
+        let expected_bus = tailcable_proto::normalize_bus_id(raw_win);
+        assert!((100..=9999).contains(&busnum));
+        assert_eq!(busnum, expected_bus.parse::<u32>().unwrap());
+        assert_eq!(devnum, 12);
+        assert_eq!(busid, format!("{expected_bus}-5.1"));
+        assert!(busid.len() < tailcable_usbip_proto::BUSID_LEN);
+        assert!(!busid.contains('#') && !busid.contains('(') && !busid.contains(')'));
+        assert_eq!(path, format!("/tailcable/usb/{expected_bus}/{busid}"));
+
+        // Linux & macOS short decimal/hex bus IDs are preserved verbatim.
+        let (lin_bus, _, lin_busid, _) = synthesize_device_identity_from_parts("1", &[3], 4);
+        assert_eq!(lin_bus, 1);
+        assert_eq!(lin_busid, "1-3");
+
+        let (mac_bus, _, mac_busid, _) = synthesize_device_identity_from_parts("01", &[2], 7);
+        assert_eq!(mac_bus, 1);
+        assert_eq!(mac_busid, "01-2");
+
+        let (hex_bus, _, hex_busid, _) = synthesize_device_identity_from_parts("1a", &[2, 4], 9);
+        assert_eq!(hex_bus, 0x1a);
+        assert_eq!(hex_busid, "1a-2.4");
     }
 }

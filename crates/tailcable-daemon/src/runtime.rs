@@ -436,7 +436,7 @@ impl HostDeviceBackendFactory for NusbDeviceBackendFactory {
         let info = devices
             .into_iter()
             .find(|candidate| {
-                candidate.bus_id() == dev.bus_id
+                tailcable_proto::normalize_bus_id(candidate.bus_id()) == dev.bus_id
                     && candidate.port_chain() == dev.port_chain.as_slice()
                     && candidate.device_address() == dev.device_address
                     && candidate.vendor_id() == dev.summary.vid

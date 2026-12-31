@@ -194,6 +194,13 @@ function createMockBridge(opts: MockBridgeOptions = {}) {
 
   const openExternalUrl = vi.fn(async () => undefined);
   const openStorageMount = vi.fn(async () => undefined);
+  const minimizeWindow = vi.fn(async () => undefined);
+  let maximizedState = false;
+  const toggleMaximizeWindow = vi.fn(async () => {
+    maximizedState = !maximizedState;
+  });
+  const closeWindow = vi.fn(async () => undefined);
+  const isWindowMaximized = vi.fn(async () => maximizedState);
   const setBridgeConfig = vi.fn(
     async () => "/Applications/TailCable.app/Contents/Resources/bin/tailcable",
   );
@@ -319,6 +326,10 @@ function createMockBridge(opts: MockBridgeOptions = {}) {
     spawnDaemon,
     openExternalUrl,
     openStorageMount,
+    minimizeWindow,
+    toggleMaximizeWindow,
+    closeWindow,
+    isWindowMaximized,
     subscribeDaemonEvents: vi.fn(async (handlers) => {
       capturedHandlers = handlers;
       return () => undefined;
@@ -352,6 +363,10 @@ function createMockBridge(opts: MockBridgeOptions = {}) {
     detach,
     openExternalUrl,
     openStorageMount,
+    minimizeWindow,
+    toggleMaximizeWindow,
+    closeWindow,
+    isWindowMaximized,
     setBridgeConfig,
     lanRequestPair,
     lanApprovePair,
@@ -1497,5 +1512,117 @@ describe("TailCable Spatial Desktop UI", () => {
     // Flush microtasks to verify spawnDaemon never fires
     await new Promise((r) => setTimeout(r, 30));
     expect(disabledMock.spawnDaemon).not.toHaveBeenCalled();
+  });
+
+  it("truncates long Windows PnP slot IDs cleanly without overlapping and keeps mode badges single-line", async () => {
+    const longBusId = "PCIROOT(0)#PCI(1400)#USBROOT(0)";
+    const longSlotId = `${longBusId}-13.1`;
+    const longCompanion = `${longBusId}-21.1`;
+    const longWinDrive: LocalUsbDeviceInfo = {
+      busid: longSlotId,
+      slot: {
+        bus_id: longBusId,
+        port_chain: [13, 1],
+        companion_ports: [{ bus_id: longBusId, port_chain: [21, 1] }],
+      },
+      device: {
+        vid: 0x346d,
+        pid: 0x5678,
+        manufacturer: "Generic",
+        product: "USB Disk 20",
+        speed: "super",
+        device_class: 0,
+        device_subclass: 0,
+        device_protocol: 0,
+        inferred_mode: "mass_storage",
+      },
+      shared: false,
+    };
+
+    const { bridge } = createMockBridge({
+      hostOs: "windows",
+      status: null,
+      localDevices: [longWinDrive],
+    });
+    render(<App bridge={bridge} pollIntervalMs={0} autoStart={false} />);
+
+    // SpatialCanvas: mode pill stays single-line (shrink-0 whitespace-nowrap) & slot label truncates with full title
+    const modePill = await screen.findByTestId(`device-mode-pill-${longSlotId}`);
+    expect(modePill).toHaveTextContent("U盘");
+    expect(modePill.className).toContain("shrink-0");
+    expect(modePill.className).toContain("whitespace-nowrap");
+
+    const slotLabel = screen.getByTestId(`device-slot-label-${longSlotId}`);
+    expect(slotLabel).toHaveAttribute("title", longSlotId);
+    expect(slotLabel.className).toContain("min-w-0");
+    expect(slotLabel.className).toContain("truncate");
+
+    // DevicePopover: 2-column grid cells have min-w-0 and slotId/companions truncate with title tooltip
+    const node = screen.getByTestId(`device-node-${longSlotId}`);
+    fireEvent.pointerDown(node, { button: 0, clientX: 120, clientY: 200 });
+    fireEvent.pointerUp(node, { clientX: 120, clientY: 200 });
+
+    const popoverSlot = await screen.findByTestId("popover-slot-value");
+    expect(popoverSlot).toHaveAttribute("title", longSlotId);
+    expect(popoverSlot.className).toContain("truncate");
+    expect(popoverSlot.parentElement?.className).toContain("min-w-0");
+
+    const popoverCompanions = screen.getByTestId("popover-companions-value");
+    expect(popoverCompanions).toHaveAttribute("title", longCompanion);
+    expect(popoverCompanions.className).toContain("truncate");
+    expect(popoverCompanions.parentElement?.className).toContain("min-w-0");
+  });
+
+  it("renders frameless Windows caption controls with pl-4 & inset hairline border on Windows, and preserves macOS pl-[84px] without Windows buttons on macOS", async () => {
+    // 1. Windows host
+    const winMock = createMockBridge({ hostOs: "windows", status: null });
+    const winView = render(<App bridge={winMock.bridge} pollIntervalMs={0} autoStart={false} />);
+
+    const winHeader = await screen.findByTestId("floating-topbar");
+    await waitFor(() => {
+      expect(winHeader.className).toContain("pl-4");
+    });
+    expect(winHeader.className).not.toContain("pl-[84px]");
+    expect(screen.getByTestId("tailcable-shell").className).toContain("ring-1");
+
+    const minBtn = await screen.findByTestId("win-btn-minimize");
+    const maxBtn = screen.getByTestId("win-btn-maximize");
+    const closeBtn = screen.getByTestId("win-btn-close");
+    expect(minBtn).not.toHaveAttribute("data-tauri-drag-region");
+    expect(maxBtn).not.toHaveAttribute("data-tauri-drag-region");
+    expect(closeBtn).not.toHaveAttribute("data-tauri-drag-region");
+
+    fireEvent.click(minBtn);
+    await waitFor(() => {
+      expect(winMock.minimizeWindow).toHaveBeenCalledTimes(1);
+    });
+
+    fireEvent.click(maxBtn);
+    await waitFor(() => {
+      expect(winMock.toggleMaximizeWindow).toHaveBeenCalledTimes(1);
+      expect(maxBtn).toHaveAttribute("aria-label", "还原窗口");
+    });
+
+    // Double-clicking empty header area toggles maximize on Windows
+    fireEvent.doubleClick(winHeader);
+    await waitFor(() => {
+      expect(winMock.toggleMaximizeWindow).toHaveBeenCalledTimes(2);
+    });
+
+    fireEvent.click(closeBtn);
+    await waitFor(() => {
+      expect(winMock.closeWindow).toHaveBeenCalledTimes(1);
+    });
+    winView.unmount();
+
+    // 2. macOS host keeps pl-[84px] traffic-light clearance and renders zero Windows caption buttons
+    const macMock = createMockBridge({ hostOs: "macos", status: null });
+    render(<App bridge={macMock.bridge} pollIntervalMs={0} autoStart={false} />);
+
+    const macHeader = await screen.findByTestId("floating-topbar");
+    expect(macHeader.className).toContain("pl-[84px]");
+    expect(screen.queryByTestId("win-btn-minimize")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("win-btn-maximize")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("win-btn-close")).not.toBeInTheDocument();
   });
 });

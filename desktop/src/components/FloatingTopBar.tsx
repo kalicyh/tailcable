@@ -1,11 +1,15 @@
 import {
   ExternalLink,
   LayoutGrid,
+  Maximize2,
+  Minimize2,
+  Minus,
   Plus,
   Power,
   RefreshCw,
   SlidersHorizontal,
   Wifi,
+  X,
 } from "lucide-react";
 import { describeTunnelLink } from "../lib/format";
 import { useTailCable } from "../lib/store";
@@ -14,6 +18,7 @@ import tailcableMark from "../assets/tailcable-mark.png";
 export function FloatingTopBar() {
   const {
     t,
+    hostOs,
     daemonOnline,
     daemonRunning,
     startingNode,
@@ -34,6 +39,10 @@ export function FloatingTopBar() {
     startNode,
     stopNode,
     openLoginUrl,
+    windowMaximized,
+    minimizeWindow,
+    toggleMaximizeWindow,
+    closeWindow,
     doctorSummary,
     busyAction,
   } = useTailCable();
@@ -63,10 +72,25 @@ export function FloatingTopBar() {
     }
   };
 
+  const handleHeaderDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
+    if (hostOs !== "windows") return;
+    if (
+      e.target instanceof Element &&
+      e.target.closest("button, a, input, select, textarea")
+    ) {
+      return;
+    }
+    void toggleMaximizeWindow();
+  };
+
   return (
     <header
+      data-testid="floating-topbar"
       data-tauri-drag-region
-      className="relative z-20 flex h-[56px] shrink-0 items-center justify-between pl-[84px] pr-4"
+      onDoubleClick={handleHeaderDoubleClick}
+      className={`relative z-20 flex h-[56px] shrink-0 items-center justify-between pr-4 ${
+        hostOs === "macos" ? "pl-[84px]" : "pl-4"
+      }`}
     >
       {/* Left: Brand emblem + live Node status capsule */}
       <div className="flex items-center gap-2.5">
@@ -294,6 +318,55 @@ export function FloatingTopBar() {
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
         </button>
+
+        {hostOs === "windows" && (
+          <>
+            <span
+              aria-hidden="true"
+              className="mx-0.5 h-4 w-px bg-[var(--glass-border)]"
+            />
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                data-testid="win-btn-minimize"
+                aria-label={t("topbar.winMinimize")}
+                title={t("topbar.winMinimize")}
+                onClick={() => void minimizeWindow()}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--ink-secondary)] transition-colors hover:bg-white/10 hover:text-[var(--ink-primary)]"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                data-testid="win-btn-maximize"
+                aria-label={
+                  windowMaximized ? t("topbar.winRestore") : t("topbar.winMaximize")
+                }
+                title={
+                  windowMaximized ? t("topbar.winRestore") : t("topbar.winMaximize")
+                }
+                onClick={() => void toggleMaximizeWindow()}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--ink-secondary)] transition-colors hover:bg-white/10 hover:text-[var(--ink-primary)]"
+              >
+                {windowMaximized ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                data-testid="win-btn-close"
+                aria-label={t("topbar.winClose")}
+                title={t("topbar.winClose")}
+                onClick={() => void closeWindow()}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-[var(--ink-secondary)] transition-colors hover:bg-rose-500/85 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </header>
   );

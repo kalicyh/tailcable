@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AttachSlotRequest,
   DoctorFixAction,
@@ -57,6 +58,10 @@ export interface TailCableBridge {
   spawnDaemon(cfg: NodeStartConfig): Promise<{ pid?: number | null; binary: string }>;
   openExternalUrl(url: string): Promise<void>;
   openStorageMount?(pathOrUrl: string): Promise<void>;
+  minimizeWindow?(): Promise<void>;
+  toggleMaximizeWindow?(): Promise<void>;
+  closeWindow?(): Promise<void>;
+  isWindowMaximized?(): Promise<boolean>;
   subscribeDaemonEvents(handlers: DaemonEventHandlers): Promise<() => void>;
   // LAN auto-discovery & 1-click / 6-digit PIN pairing
   lanDiscover?(): Promise<LanDiscoverPayload>;
@@ -169,6 +174,38 @@ export class TauriTailCableBridge implements TailCableBridge {
       throw new Error("Storage mount path or URL must not be empty");
     }
     await invoke("open_storage_mount", { pathOrUrl: trimmed });
+  }
+
+  async minimizeWindow(): Promise<void> {
+    try {
+      await getCurrentWindow().minimize();
+    } catch {
+      // Non-fatal outside Tauri runtime.
+    }
+  }
+
+  async toggleMaximizeWindow(): Promise<void> {
+    try {
+      await getCurrentWindow().toggleMaximize();
+    } catch {
+      // Non-fatal outside Tauri runtime.
+    }
+  }
+
+  async closeWindow(): Promise<void> {
+    try {
+      await getCurrentWindow().close();
+    } catch {
+      // Non-fatal outside Tauri runtime.
+    }
+  }
+
+  async isWindowMaximized(): Promise<boolean> {
+    try {
+      return await getCurrentWindow().isMaximized();
+    } catch {
+      return false;
+    }
   }
 
   async subscribeDaemonEvents(handlers: DaemonEventHandlers): Promise<() => void> {

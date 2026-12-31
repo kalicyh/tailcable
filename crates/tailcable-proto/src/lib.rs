@@ -18,7 +18,7 @@ pub use rpc::{
     ControlResponse, DataStreamHandshake, FastPathKind, HostPushEvent, LeaseInfo, LinkTelemetry,
     SharedSlotInfo,
 };
-pub use slot::{PhysicalSlotId, PortAddress, ShareMode, SlotState};
+pub use slot::{normalize_bus_id, PhysicalSlotId, PortAddress, ShareMode, SlotState};
 pub use usb::{
     infer_device_mode, InferredDeviceMode, UsbDeviceSummary, UsbInterfaceSummary, UsbSpeed,
 };

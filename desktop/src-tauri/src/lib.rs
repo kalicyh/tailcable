@@ -785,6 +785,8 @@ pub fn run() {
 
                 #[cfg(target_os = "windows")]
                 {
+                    let _ = window.set_decorations(false);
+                    let _ = window.set_shadow(true);
                     if apply_mica(&window, Some(true)).is_err() {
                         let _ = apply_acrylic(&window, Some((16, 20, 28, 170)));
                     }

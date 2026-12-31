@@ -223,6 +223,10 @@ export interface TailCableContextValue {
   detachAttachment: (attachmentId: string) => Promise<boolean>;
   openLoginUrl: (url?: string | null) => Promise<void>;
   openStorageMount: (pathOrUrl: string) => Promise<void>;
+  windowMaximized: boolean;
+  minimizeWindow: () => Promise<void>;
+  toggleMaximizeWindow: () => Promise<void>;
+  closeWindow: () => Promise<void>;
   copyText: (text: string) => Promise<void>;
 }
 
@@ -312,6 +316,7 @@ export function TailCableProvider({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
+  const [windowMaximized, setWindowMaximized] = useState(false);
 
   const t = useCallback(
     (key: I18nKey, vars?: Record<string, string | number>) => translate(locale, key, vars),
@@ -1219,6 +1224,46 @@ export function TailCableProvider({
     [bridge, locale, pushToast],
   );
 
+  // Track maximized state on frameless Windows window so Maximize/Restore icon stays accurate
+  useEffect(() => {
+    if (!bridge.isWindowMaximized) return;
+    let active = true;
+    const syncMaximized = async () => {
+      try {
+        const maxed = await bridge.isWindowMaximized!();
+        if (active) setWindowMaximized(Boolean(maxed));
+      } catch {
+        // Ignore outside Tauri runtime.
+      }
+    };
+    void syncMaximized();
+    const onResize = () => void syncMaximized();
+    window.addEventListener("resize", onResize);
+    return () => {
+      active = false;
+      window.removeEventListener("resize", onResize);
+    };
+  }, [bridge]);
+
+  const minimizeWindow = useCallback(async () => {
+    await bridge.minimizeWindow?.();
+  }, [bridge]);
+
+  const toggleMaximizeWindow = useCallback(async () => {
+    await bridge.toggleMaximizeWindow?.();
+    if (bridge.isWindowMaximized) {
+      try {
+        setWindowMaximized(Boolean(await bridge.isWindowMaximized()));
+      } catch {
+        // Ignore outside Tauri runtime.
+      }
+    }
+  }, [bridge]);
+
+  const closeWindow = useCallback(async () => {
+    await bridge.closeWindow?.();
+  }, [bridge]);
+
   const copyText = useCallback(
     async (text: string) => {
       try {
@@ -1323,6 +1368,10 @@ export function TailCableProvider({
     detachAttachment,
     openLoginUrl,
     openStorageMount,
+    windowMaximized,
+    minimizeWindow,
+    toggleMaximizeWindow,
+    closeWindow,
     copyText,
   };
 

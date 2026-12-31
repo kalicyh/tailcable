@@ -950,6 +950,7 @@ dependencies = [
  "dashmap",
  "futures-util",
  "nusb",
+ "tailcable-proto",
  "tailcable-usbip-proto",
  "thiserror",
  "tokio",

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 pub use tailcable_proto::{
-    infer_device_mode, InferredDeviceMode, PhysicalSlotId, PortAddress, UsbDeviceSummary,
-    UsbInterfaceSummary, UsbSpeed,
+    infer_device_mode, normalize_bus_id, InferredDeviceMode, PhysicalSlotId, PortAddress,
+    UsbDeviceSummary, UsbInterfaceSummary, UsbSpeed,
 };
 
 pub mod linux_sysfs;
@@ -79,9 +79,12 @@ pub enum SysError {
 /// Convenience result alias for `tailcable-sys`.
 pub type Result<T> = std::result::Result<T, SysError>;
 
-/// Formats a canonical USB/IP-style busid (e.g. `"1-2.3"` or `"01-1.2"`).
+/// Formats a canonical USB/IP-style busid (e.g. `"1-2.3"`, `"01-1.2"`, or `"4821-5.1"`).
+///
+/// Normalizes `bus_id` via [`normalize_bus_id`] so long Windows PnP paths are
+/// always shortened into USB/IP-safe identifiers (`< 32` bytes).
 pub fn format_busid(bus_id: &str, port_chain: &[u8]) -> String {
-    PortAddress::new(bus_id, port_chain.to_vec()).canonical_id()
+    PortAddress::new(normalize_bus_id(bus_id), port_chain.to_vec()).canonical_id()
 }
 
 /// Computes a 32-bit USB/IP `devid = (busnum << 16) | devnum`.

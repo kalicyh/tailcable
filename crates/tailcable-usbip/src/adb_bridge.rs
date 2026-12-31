@@ -544,6 +544,33 @@ impl AdbUsbTransport for NusbAdbTransport {
     }
 }
 
+fn format_adb_device_busid(raw_bus_id: &str, port_chain: &[u8]) -> String {
+    let norm_bus = tailcable_proto::normalize_bus_id(raw_bus_id);
+    let chain = port_chain
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    if chain.is_empty() {
+        norm_bus
+    } else {
+        format!("{norm_bus}-{chain}")
+    }
+}
+
+fn format_raw_device_busid(raw_bus_id: &str, port_chain: &[u8]) -> String {
+    let chain = port_chain
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(".");
+    if chain.is_empty() {
+        raw_bus_id.to_string()
+    } else {
+        format!("{raw_bus_id}-{chain}")
+    }
+}
+
 /// Convenience helper that locates a live Android ADB device via `nusb::list_devices()` matching
 /// `busid` + `vid:pid` (with safe fallback matching when `busid` formatting differs across OSes)
 /// and opens it as an [`AdbUsbTransport`].
@@ -565,30 +592,21 @@ pub async fn open_adb_device_by_busid(
         })
     };
 
-    let format_info_busid = |d: &nusb::DeviceInfo| {
-        let chain = d
-            .port_chain()
-            .iter()
-            .map(u8::to_string)
-            .collect::<Vec<_>>()
-            .join(".");
-        if chain.is_empty() {
-            d.bus_id().to_string()
-        } else {
-            format!("{}-{chain}", d.bus_id())
-        }
+    let busid_matches = |d: &nusb::DeviceInfo| {
+        format_adb_device_busid(d.bus_id(), d.port_chain()) == busid
+            || format_raw_device_busid(d.bus_id(), d.port_chain()) == busid
     };
 
     let vid_pid_matches = |d: &nusb::DeviceInfo| {
         (vid == 0 || d.vendor_id() == vid) && (pid == 0 || d.product_id() == pid)
     };
 
-    // Priority 1: Exact busid match + VID:PID match.
+    // Priority 1: Exact normalized (or raw) busid match + VID:PID match.
     let selected = devices
         .iter()
-        .find(|d| format_info_busid(d) == busid && vid_pid_matches(d))
-        // Priority 2: Exact busid match (ignoring VID:PID if 0 or changed).
-        .or_else(|| devices.iter().find(|d| format_info_busid(d) == busid))
+        .find(|d| busid_matches(d) && vid_pid_matches(d))
+        // Priority 2: Exact normalized (or raw) busid match (ignoring VID:PID if 0 or changed).
+        .or_else(|| devices.iter().find(|d| busid_matches(d)))
         // Priority 3: VID:PID match exposing an ADB interface (handles OS busid prefix differences).
         .or_else(|| {
             if vid != 0 && pid != 0 {
@@ -1511,5 +1529,17 @@ mod tests {
             .expect("bridge did not exit on truncated payload")
             .unwrap();
         assert!(matches!(res, Err(AdbBridgeError::UnexpectedEof)));
+    }
+
+    #[test]
+    fn adb_busid_formatting_normalizes_windows_pnp_and_preserves_unix() {
+        let raw_win = "PCIROOT(0)#PCI(1400)#USBROOT(0)";
+        let norm_win = tailcable_proto::normalize_bus_id(raw_win);
+        let formatted = format_adb_device_busid(raw_win, &[5, 1]);
+        assert_eq!(formatted, format!("{norm_win}-5.1"));
+        assert!(formatted.len() < 32);
+        assert_eq!(format_adb_device_busid(raw_win, &[]), norm_win);
+        assert_eq!(format_adb_device_busid("01", &[2]), "01-2");
+        assert_eq!(format_adb_device_busid("1", &[3, 1]), "1-3.1");
     }
 }

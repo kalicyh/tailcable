@@ -4,6 +4,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::usb::UsbDeviceSummary;
 
+/// Normalizes an OS-provided USB host controller `bus_id` into a short,
+/// deterministic, USB/IP-safe identifier.
+///
+/// - Already-short Linux/macOS numeric or hex IDs (`1..=8` ASCII hex digits,
+///   e.g. `"1"`, `"01"`, `"14"`) are preserved verbatim.
+/// - Long or non-alphanumeric Windows PnP location strings (e.g.
+///   `"PCIROOT(0)#PCI(1400)#USBROOT(0)"`) are deterministically mapped via
+///   32-bit FNV-1a to a 3–4 digit decimal ID in `100..=9999` (fits `u16`
+///   for `devid`, keeps `busid` well under USB/IP's 31-char limit even at
+///   max hub depth, and stays stable across reboots/hotplugs for Port-Sticky).
+pub fn normalize_bus_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed.len() <= 8 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return trimmed.to_string();
+    }
+
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in trimmed.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (100 + (hash % 9900)).to_string()
+}
+
 /// A single OS-reported USB bus & hub port-chain address (e.g. bus `"1"`, port chain `[2, 3]`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PortAddress {

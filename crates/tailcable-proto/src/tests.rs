@@ -4,12 +4,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::codec::{Decoder, Encoder, Framed};
 
 use crate::{
-    infer_device_mode, read_data_handshake, write_data_handshake, AccessPolicy, ClientCapabilities,
-    ControlCodec, ControlError, ControlErrorCode, ControlFrame, ControlRequest, ControlResponse,
-    DataHandshakeCodec, DataStreamHandshake, FastPathKind, HostPushEvent, InferredDeviceMode,
-    LeaseInfo, LinkTelemetry, PhysicalSlotId, PolicyDecision, PortAddress, ProtoError, ShareMode,
-    SharedSlotInfo, SlotState, UsbDeviceSummary, UsbInterfaceSummary, UsbSpeed,
-    CONTROL_PROTOCOL_VERSION, DEFAULT_DATA_PORT,
+    infer_device_mode, normalize_bus_id, read_data_handshake, write_data_handshake, AccessPolicy,
+    ClientCapabilities, ControlCodec, ControlError, ControlErrorCode, ControlFrame, ControlRequest,
+    ControlResponse, DataHandshakeCodec, DataStreamHandshake, FastPathKind, HostPushEvent,
+    InferredDeviceMode, LeaseInfo, LinkTelemetry, PhysicalSlotId, PolicyDecision, PortAddress,
+    ProtoError, ShareMode, SharedSlotInfo, SlotState, UsbDeviceSummary, UsbInterfaceSummary,
+    UsbSpeed, CONTROL_PROTOCOL_VERSION, DEFAULT_DATA_PORT,
 };
 
 fn iface(
@@ -26,6 +26,55 @@ fn iface(
         protocol,
         interface_name: name.map(str::to_string),
     }
+}
+
+#[test]
+fn normalize_bus_id_preserves_short_hex_and_hashes_windows_pnp_deterministically() {
+    // Linux numeric bus IDs preserved verbatim
+    assert_eq!(normalize_bus_id("1"), "1");
+    assert_eq!(normalize_bus_id("12"), "12");
+    assert_eq!(normalize_bus_id("  12  "), "12");
+
+    // macOS hex bus IDs preserved verbatim (up to 8 ASCII hex digits)
+    assert_eq!(normalize_bus_id("00"), "00");
+    assert_eq!(normalize_bus_id("01"), "01");
+    assert_eq!(normalize_bus_id("14"), "14");
+    assert_eq!(normalize_bus_id("02000000"), "02000000");
+
+    // Windows PnP location strings deterministically mapped into 100..=9999
+    let win_xhci = "PCIROOT(0)#PCI(1400)#USBROOT(0)";
+    let norm_xhci = normalize_bus_id(win_xhci);
+    let parsed_xhci: u16 = norm_xhci.parse().expect("decimal u16");
+    assert!((100..=9999).contains(&parsed_xhci));
+    // Determinism & idempotence
+    assert_eq!(normalize_bus_id(win_xhci), norm_xhci);
+    assert_eq!(normalize_bus_id(&norm_xhci), norm_xhci);
+
+    // Distinct PCIe bridge paths hash to distinct normalized IDs in 100..=9999
+    let bridge_a = "PCIROOT(0)#PCI(1C04)#PCI(0000)#USBROOT(0)";
+    let bridge_b = "PCIROOT(0)#PCI(1C05)#PCI(0000)#USBROOT(0)";
+    let norm_a = normalize_bus_id(bridge_a);
+    let norm_b = normalize_bus_id(bridge_b);
+    let parsed_a: u16 = norm_a.parse().expect("bridge_a decimal u16");
+    let parsed_b: u16 = norm_b.parse().expect("bridge_b decimal u16");
+    assert!((100..=9999).contains(&parsed_a));
+    assert!((100..=9999).contains(&parsed_b));
+    assert_ne!(norm_a, norm_b);
+    assert_eq!(normalize_bus_id(&norm_a), norm_a);
+    assert_eq!(normalize_bus_id(&norm_b), norm_b);
+
+    // Max hub depth busid remains well under USB/IP's 31-byte limit
+    let deep_busid =
+        PortAddress::new(norm_xhci.clone(), vec![15, 14, 13, 12, 11, 10, 9]).canonical_id();
+    assert!(deep_busid.len() <= 31, "deep busid too long: {deep_busid}");
+
+    // Empty / whitespace fallback produces a valid deterministic ID in 100..=9999
+    let empty_norm = normalize_bus_id("");
+    let ws_norm = normalize_bus_id("   ");
+    assert_eq!(empty_norm, ws_norm);
+    let parsed_empty: u16 = empty_norm.parse().expect("empty fallback decimal u16");
+    assert!((100..=9999).contains(&parsed_empty));
+    assert_eq!(normalize_bus_id(&empty_norm), empty_norm);
 }
 
 #[test]

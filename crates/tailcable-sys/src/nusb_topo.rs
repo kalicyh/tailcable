@@ -14,9 +14,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::{
-    compute_devid, format_busid, infer_device_mode, EnumeratedUsbDevice, HotplugEvent,
-    PhysicalSlotId, Result, SysError, TopologyProvider, UsbDeviceSummary, UsbInterfaceSummary,
-    UsbSpeed,
+    compute_devid, format_busid, infer_device_mode, normalize_bus_id, EnumeratedUsbDevice,
+    HotplugEvent, PhysicalSlotId, Result, SysError, TopologyProvider, UsbDeviceSummary,
+    UsbInterfaceSummary, UsbSpeed,
 };
 
 /// Maps `nusb::Speed` into `tailcable_proto::UsbSpeed`.
@@ -38,7 +38,7 @@ pub fn format_device_id(id: DeviceId) -> String {
 
 /// Converts a live `nusb::DeviceInfo` into a TailCable [`EnumeratedUsbDevice`].
 pub fn device_info_to_enumerated(info: &DeviceInfo) -> EnumeratedUsbDevice {
-    let bus_id = info.bus_id().to_string();
+    let bus_id = normalize_bus_id(info.bus_id());
     let port_chain = info.port_chain().to_vec();
     let device_address = info.device_address();
     let busid = format_busid(&bus_id, &port_chain);
@@ -237,10 +237,47 @@ mod tests {
             assert!(!dev.device_id.is_empty());
             assert!(!dev.bus_id.is_empty());
             assert!(!dev.busid.is_empty());
+            crate::windows_driver::validate_busid(&dev.busid)
+                .expect("enumerated busid must be USB/IP-safe");
             assert_ne!(dev.devid, 0);
             let slot = provider.resolve_physical_slot(dev);
             assert!(slot.matches_port(&dev.bus_id, &dev.port_chain));
         }
+    }
+
+    #[test]
+    fn windows_pnp_bus_id_normalizes_to_usbip_safe_busid_and_devid() {
+        let raw_a = "PCIROOT(0)#PCI(1400)#USBROOT(0)";
+        let raw_b = "PCIROOT(0)#PCI(1C04)#PCI(0000)#USBROOT(0)";
+        let raw_c = "PCIROOT(0)#PCI(1C05)#PCI(0000)#USBROOT(0)";
+
+        let norm_a = normalize_bus_id(raw_a);
+        let norm_b = normalize_bus_id(raw_b);
+        let norm_c = normalize_bus_id(raw_c);
+        assert_eq!(norm_a, normalize_bus_id(raw_a));
+        assert_eq!(norm_a, normalize_bus_id(&norm_a));
+        assert_ne!(norm_b, norm_c);
+
+        // Even at max USB hub depth (6 tiers), formatted busid stays well under USB/IP's 31-byte cap.
+        let deep_chain = [13u8, 4, 2, 1, 3, 2];
+        let busid_from_raw = format_busid(raw_a, &deep_chain);
+        let busid_from_norm = format_busid(&norm_a, &deep_chain);
+        assert_eq!(busid_from_raw, busid_from_norm);
+        assert!(
+            busid_from_norm.len() < 32,
+            "busid too long: {busid_from_norm}"
+        );
+        crate::windows_driver::validate_busid(&busid_from_norm)
+            .expect("normalized Windows busid must pass validate_busid");
+
+        let parsed_bus: u16 = norm_a
+            .parse()
+            .expect("normalized Windows bus_id must fit u16");
+        assert!((100..=9999).contains(&parsed_bus));
+        assert_eq!(
+            compute_devid(&norm_a, None, 7),
+            (u32::from(parsed_bus) << 16) | 7
+        );
     }
 
     #[test]

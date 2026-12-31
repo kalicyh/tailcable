@@ -13,6 +13,10 @@ const ZH = {
   "topbar.refresh": "刷新设备与网络状态",
   "topbar.doctor": "支持矩阵",
   "topbar.settings": "设置",
+  "topbar.winMinimize": "最小化",
+  "topbar.winMaximize": "最大化",
+  "topbar.winRestore": "还原窗口",
+  "topbar.winClose": "关闭",
   "topbar.peerCount": "{count} 台在线",
   "topbar.peerOfflineTag": "离线",
 
@@ -280,6 +284,10 @@ const EN: Record<I18nKey, string> = {
   "topbar.refresh": "Refresh devices and network status",
   "topbar.doctor": "Support Matrix",
   "topbar.settings": "Settings",
+  "topbar.winMinimize": "Minimize",
+  "topbar.winMaximize": "Maximize",
+  "topbar.winRestore": "Restore",
+  "topbar.winClose": "Close",
   "topbar.peerCount": "{count} online",
   "topbar.peerOfflineTag": "Offline",
 

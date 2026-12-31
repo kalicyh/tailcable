@@ -265,32 +265,46 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
 
         {/* Technical specs grid */}
         <div className="mt-4 grid grid-cols-2 gap-2.5 rounded-xl bg-white/[0.035] p-3 text-[12px] ring-1 ring-[var(--glass-border)]">
-          <div>
+          <div className="min-w-0">
             <div className="text-[10.5px] text-[var(--ink-muted)]">{t("popover.physicalSlot")}</div>
-            <div className="mt-0.5 font-mono text-[var(--ink-primary)]">{slotId}</div>
+            <div
+              data-testid="popover-slot-value"
+              title={slotId}
+              className="mt-0.5 truncate font-mono text-[var(--ink-primary)] select-text"
+            >
+              {slotId}
+            </div>
           </div>
           {usbDevice && (
-            <div>
+            <div className="min-w-0">
               <div className="text-[10.5px] text-[var(--ink-muted)]">{t("popover.vidPid")}</div>
-              <div className="mt-0.5 font-mono text-[var(--ink-primary)]">
+              <div className="mt-0.5 truncate font-mono text-[var(--ink-primary)] select-text">
                 {formatVidPid(usbDevice.vid, usbDevice.pid)}
               </div>
             </div>
           )}
           {speedMeta && (
-            <div>
+            <div className="min-w-0">
               <div className="text-[10.5px] text-[var(--ink-muted)]">{t("popover.speed")}</div>
-              <div className="mt-0.5 text-[var(--ink-secondary)]">{speedMeta.label}</div>
+              <div className="mt-0.5 truncate text-[var(--ink-secondary)]" title={speedMeta.label}>
+                {speedMeta.label}
+              </div>
             </div>
           )}
           {companions.length > 0 && (
-            <div>
+            <div className="min-w-0">
               <div className="text-[10.5px] text-[var(--ink-muted)]">{t("popover.companions")}</div>
-              <div className="mt-0.5 font-mono text-emerald-300">{companions.join(", ")}</div>
+              <div
+                data-testid="popover-companions-value"
+                title={companions.join(", ")}
+                className="mt-0.5 truncate font-mono text-emerald-300 select-text"
+              >
+                {companions.join(", ")}
+              </div>
             </div>
           )}
           {usbDevice?.serial && (
-            <div className="col-span-2">
+            <div className="col-span-2 min-w-0">
               <div className="text-[10.5px] text-[var(--ink-muted)]">{t("popover.serial")}</div>
               <div className="mt-0.5 truncate font-mono text-[11.5px] text-[var(--ink-secondary)] select-text">
                 {usbDevice.serial}

@@ -668,16 +668,26 @@ export function SpatialCanvas() {
         </div>
 
         {/* Clean centered device label + tiny translucent mode pill */}
-        <div className="mt-2 max-w-[132px] truncate text-[12.5px] font-medium text-[var(--ink-primary)]">
+        <div
+          title={item.title}
+          className="mt-2 w-full max-w-[132px] truncate text-[12.5px] font-medium text-[var(--ink-primary)]"
+        >
           {item.title}
         </div>
-        <div className="mt-1 flex items-center justify-center gap-1">
+        <div className="mt-1 flex w-full max-w-[132px] items-center justify-center gap-1 overflow-hidden">
           <span
-            className={`rounded-full px-1.5 py-[1px] text-[10px] font-medium ring-1 ${modeBadgeClass}`}
+            data-testid={`device-mode-pill-${item.slotId}`}
+            className={`shrink-0 whitespace-nowrap rounded-full px-1.5 py-[1px] text-[10px] font-medium ring-1 ${modeBadgeClass}`}
           >
             {item.modeShort}
           </span>
-          <span className="font-mono text-[10px] text-[var(--ink-muted)]">{item.slotId}</span>
+          <span
+            data-testid={`device-slot-label-${item.slotId}`}
+            title={item.slotId}
+            className="min-w-0 truncate font-mono text-[10px] text-[var(--ink-muted)]"
+          >
+            {item.slotId}
+          </span>
         </div>
 
         {item.statusCaption && (

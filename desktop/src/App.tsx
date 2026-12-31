@@ -9,10 +9,15 @@ import { TailCableProvider, useTailCable } from "./lib/store";
 import type { TailCableBridge } from "./lib/bridge";
 
 function TailCableShell() {
-  const { t, config, loginUrl, openLoginUrl, copyText, toasts } = useTailCable();
+  const { t, hostOs, config, loginUrl, openLoginUrl, copyText, toasts } = useTailCable();
 
   return (
-    <div className="spatial-atmosphere relative flex h-screen w-screen flex-col overflow-hidden text-[var(--ink-primary)]">
+    <div
+      data-testid="tailcable-shell"
+      className={`spatial-atmosphere relative flex h-screen w-screen flex-col overflow-hidden text-[var(--ink-primary)] ${
+        hostOs === "windows" ? "ring-1 ring-inset ring-[var(--glass-border)]" : ""
+      }`}
+    >
       {/* Subtle precision spatial dot-grid layer */}
       <div className="spatial-dot-grid pointer-events-none absolute inset-0 z-0" />
 
