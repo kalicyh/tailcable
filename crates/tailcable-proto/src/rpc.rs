@@ -18,6 +18,12 @@ pub struct SharedSlotInfo {
     pub current_device: Option<UsbDeviceSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_lease_holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_fast_path: Option<FastPathKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_volume_name: Option<String>,
 }
 
 /// Active lease details granted by a Host to a Client for a shared USB slot.
@@ -54,15 +60,18 @@ pub struct ClientCapabilities {
     #[serde(default)]
     pub supports_fastpath_adb: bool,
     #[serde(default)]
+    pub supports_fastpath_storage: bool,
+    #[serde(default)]
     pub sticky_reenumeration: bool,
 }
 
-/// Native zero-VM protocol fast-path type (primarily for macOS clients).
+/// Native zero-VM protocol fast-path type (e.g. Serial PTY, ADB TCP, or macOS USB Storage WebDAV).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FastPathKind {
     Serial,
     Adb,
+    Storage,
 }
 
 /// Control Plane requests sent from Client -> Host over `:32410`.
@@ -134,6 +143,10 @@ pub enum ControlResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_token: Option<String>,
         data_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_fast_path: Option<FastPathKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        storage_volume_name: Option<String>,
     },
     LeaseReleased {
         lease_id: String,
@@ -147,6 +160,8 @@ pub enum ControlResponse {
         kind: FastPathKind,
         session_token: String,
         data_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume_name: Option<String>,
     },
     Error(ControlError),
 }
@@ -162,6 +177,10 @@ pub enum HostPushEvent {
         device: UsbDeviceSummary,
         session_token: String,
         data_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_fast_path: Option<FastPathKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        storage_volume_name: Option<String>,
     },
     SlotReenumerating {
         lease_id: String,

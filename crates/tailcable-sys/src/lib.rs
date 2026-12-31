@@ -23,7 +23,14 @@ pub mod macos;
 pub mod macos_fastpath;
 pub mod macos_vm;
 pub mod nusb_topo;
+pub mod storage_fastpath;
 pub mod windows_driver;
+
+pub use storage_fastpath::{
+    default_storage_mount_root, mount_webdav_volume, resolve_usb_storage_volumes,
+    sanitize_volume_dir_name, unmount_webdav_volume, MountedUsbVolume, StorageExportRoot,
+    StorageMountInfo,
+};
 
 #[cfg(target_os = "linux")]
 pub mod linux;

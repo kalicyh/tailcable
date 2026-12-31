@@ -311,6 +311,8 @@ fn dispatch_control_request(
                 device: outcome.device.map(Box::new),
                 session_token: outcome.session_token,
                 data_port: outcome.data_port,
+                preferred_fast_path: outcome.preferred_fast_path,
+                storage_volume_name: outcome.storage_volume_name,
             },
             Err(err) => ControlResponse::Error(err),
         },
@@ -332,6 +334,7 @@ fn dispatch_control_request(
                     kind: outcome.kind,
                     session_token: outcome.session_token,
                     data_port: outcome.data_port,
+                    volume_name: outcome.volume_name,
                 },
                 Err(err) => ControlResponse::Error(err),
             }
@@ -347,6 +350,8 @@ pub struct AcquiredLease {
     pub device: Option<UsbDeviceSummary>,
     pub session_token: Option<String>,
     pub data_port: u16,
+    pub preferred_fast_path: Option<FastPathKind>,
+    pub storage_volume_name: Option<String>,
 }
 
 /// Typed result of [`ControlClient::request_fast_path`].
@@ -356,6 +361,7 @@ pub struct FastPathGrant {
     pub kind: FastPathKind,
     pub session_token: String,
     pub data_port: u16,
+    pub volume_name: Option<String>,
 }
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ControlResponse>>>>;
@@ -502,12 +508,16 @@ impl ControlClient {
                 device,
                 session_token,
                 data_port,
+                preferred_fast_path,
+                storage_volume_name,
             } => Ok(AcquiredLease {
                 lease,
                 busid,
                 device: device.map(|d| *d),
                 session_token,
                 data_port,
+                preferred_fast_path,
+                storage_volume_name,
             }),
             ControlResponse::Error(err) => Err(DaemonError::RemoteControl(err)),
             other => Err(DaemonError::UnexpectedResponse(format!("{other:?}"))),
@@ -562,11 +572,13 @@ impl ControlClient {
                 kind,
                 session_token,
                 data_port,
+                volume_name,
             } => Ok(FastPathGrant {
                 slot_id,
                 kind,
                 session_token,
                 data_port,
+                volume_name,
             }),
             ControlResponse::Error(err) => Err(DaemonError::RemoteControl(err)),
             other => Err(DaemonError::UnexpectedResponse(format!("{other:?}"))),

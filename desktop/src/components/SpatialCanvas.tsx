@@ -240,29 +240,38 @@ export function SpatialCanvas() {
       const usb: UsbDeviceSummary | null = matchingSlot?.current_device ?? null;
       const modeMeta = getModeBadge(usb?.inferred_mode ?? "unknown", locale);
       const isReenum = att.state === "reenumerating";
+      const isStorageFastpath = !isReenum && att.fast_path === "storage";
       const isAdbFastpath = Boolean(
         !isReenum &&
-          att.local_bridge_addr &&
-          (usb?.inferred_mode === "adb" || !usb),
+          !isStorageFastpath &&
+          (att.fast_path === "adb" ||
+            (att.local_bridge_addr && (usb?.inferred_mode === "adb" || !usb))),
       );
+
+      const fastpathGlow = isStorageFastpath || isAdbFastpath;
+      const storageCaption = att.volume_name
+        ? t("canvas.badgeStorageFastpath", { volume: att.volume_name })
+        : t("canvas.badgeStorageReady");
 
       left.push({
         id: `remote-attached:${att.attachment_id}`,
         side: "left",
         origin: "remote_attached",
-        title: usb ? formatCompactDeviceName(usb, locale) : att.slot_id,
+        title: usb ? formatCompactDeviceName(usb, locale) : (att.volume_name ?? att.slot_id),
         slotId: att.slot_id,
         modeShort: modeMeta.shortLabel,
         modeAccent: modeMeta.accent,
-        kind: inferDeviceKind(usb),
-        glowAccent: isReenum ? "amber" : isAdbFastpath ? "emerald" : "sky",
+        kind: isStorageFastpath && !usb ? "storage" : inferDeviceKind(usb),
+        glowAccent: isReenum ? "amber" : fastpathGlow ? "emerald" : "sky",
         statusCaption: isReenum
           ? t("canvas.badgeReenumerating")
-          : isAdbFastpath && att.local_bridge_addr
-            ? t("canvas.badgeAdbFastpath", { addr: att.local_bridge_addr })
-            : t("canvas.badgeAttachedLocal"),
+          : isStorageFastpath
+            ? storageCaption
+            : isAdbFastpath && att.local_bridge_addr
+              ? t("canvas.badgeAdbFastpath", { addr: att.local_bridge_addr })
+              : t("canvas.badgeAttachedLocal"),
         animatedBranch: true,
-        branchColor: isReenum ? "#FBBF24" : isAdbFastpath ? "#34D399" : "#38BDF8",
+        branchColor: isReenum ? "#FBBF24" : fastpathGlow ? "#34D399" : "#38BDF8",
         attachmentId: att.attachment_id,
         peerHostname: peerFromAtt?.hostname ?? att.peer_addr,
         inspected: {
@@ -280,16 +289,20 @@ export function SpatialCanvas() {
         if (attachedRemoteKey.has(rSlot.slot_id)) continue;
         const usb = rSlot.current_device ?? null;
         const modeMeta = getModeBadge(usb?.inferred_mode ?? "unknown", locale);
+        const prefersStorage = rSlot.preferred_fast_path === "storage";
         right.push({
           id: `remote-avail:${selectedPeer.hostname}/${rSlot.slot_id}`,
           side: "right",
           origin: "remote_available",
-          title: usb ? formatCompactDeviceName(usb, locale) : rSlot.slot_id,
+          title: usb
+            ? formatCompactDeviceName(usb, locale)
+            : (rSlot.storage_volume_name ?? rSlot.slot_id),
           slotId: rSlot.slot_id,
           modeShort: modeMeta.shortLabel,
           modeAccent: modeMeta.accent,
-          kind: inferDeviceKind(usb),
+          kind: prefersStorage && !usb ? "storage" : inferDeviceKind(usb),
           glowAccent: "idle",
+          statusCaption: prefersStorage ? t("canvas.badgeRemoteStorageHint") : undefined,
           peerHostname: selectedPeer.hostname,
           animatedBranch: false,
           branchColor: "var(--branch-idle)",
@@ -1186,8 +1199,19 @@ export function SpatialCanvas() {
 
       {/* Whisper-quiet bottom interaction guide */}
       <footer className="relative z-10 mt-auto flex items-center justify-center pt-2">
-        <div className="rounded-full px-3.5 py-1 text-[11.5px] text-[var(--ink-muted)]">
-          {t("canvas.dragTipFooter")}
+        <div className="flex flex-wrap items-center justify-center gap-1.5 rounded-full px-3.5 py-1 text-[11.5px] text-[var(--ink-muted)]">
+          <span>{t("canvas.dragTipFooter")}</span>
+          <span aria-hidden="true" className="opacity-45">
+            ·
+          </span>
+          <button
+            type="button"
+            data-testid="footer-platform-matrix-btn"
+            onClick={() => setActiveDrawer("doctor")}
+            className="cursor-pointer font-medium text-sky-300/90 transition-colors hover:text-sky-200"
+          >
+            {t("canvas.platformMatrixBtn")}
+          </button>
         </div>
       </footer>
 

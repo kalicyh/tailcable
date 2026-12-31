@@ -34,6 +34,7 @@ const STORAGE_KEY = "tailcable.desktop.prefs.v1";
 interface PersistedPreferences {
   locale: Locale;
   theme: ThemePreference;
+  autoStart: boolean;
   transportMode: TransportMode;
   hostname: string;
   controlMode: "tailscale" | "headscale";
@@ -49,6 +50,7 @@ interface PersistedPreferences {
 export const DEFAULT_PREFS: PersistedPreferences = {
   locale: "zh-CN",
   theme: "dark",
+  autoStart: true,
   transportMode: "hybrid",
   hostname: "",
   controlMode: "tailscale",
@@ -88,6 +90,7 @@ function loadPreferences(): PersistedPreferences {
         parsed.theme === "light" || parsed.theme === "system" || parsed.theme === "dark"
           ? parsed.theme
           : "dark",
+      autoStart: typeof parsed.autoStart === "boolean" ? parsed.autoStart : true,
       transportMode:
         parsed.transportMode === "lan" ||
         parsed.transportMode === "tailscale" ||
@@ -143,6 +146,8 @@ export interface TailCableContextValue {
   resolvedBinary: string | null;
 
   // Node & Network settings
+  autoStart: boolean;
+  setAutoStart: (enabled: boolean) => void;
   config: NodeStartConfig;
   updateConfig: <K extends keyof NodeStartConfig>(key: K, value: NodeStartConfig[K]) => void;
   configDirtyWhileRunning: boolean;
@@ -206,7 +211,10 @@ export interface TailCableContextValue {
   generateLanCode: () => Promise<void>;
   pairLanWithCode: (target: string, code: string) => Promise<boolean>;
   unpairLanPeer: (nodeId: string, hostname: string) => Promise<boolean>;
-  startNode: (overrideMode?: TransportMode) => Promise<void>;
+  startNode: (
+    overrideMode?: TransportMode,
+    opts?: { silentToast?: boolean },
+  ) => Promise<void>;
   stopNode: () => Promise<void>;
   restartNode: () => Promise<void>;
   shareLocalToPeer: (slotId: string, peer: MeshPeer | null) => Promise<boolean>;
@@ -214,6 +222,7 @@ export interface TailCableContextValue {
   attachSlot: (peerHostname: string, slotId: string, sticky?: boolean) => Promise<boolean>;
   detachAttachment: (attachmentId: string) => Promise<boolean>;
   openLoginUrl: (url?: string | null) => Promise<void>;
+  openStorageMount: (pathOrUrl: string) => Promise<void>;
   copyText: (text: string) => Promise<void>;
 }
 
@@ -222,12 +231,14 @@ const TailCableContext = createContext<TailCableContextValue | null>(null);
 export interface TailCableProviderProps {
   bridge?: TailCableBridge;
   pollIntervalMs?: number;
+  autoStart?: boolean;
   children: React.ReactNode;
 }
 
 export function TailCableProvider({
   bridge: injectedBridge,
   pollIntervalMs = 3500,
+  autoStart: autoStartProp,
   children,
 }: TailCableProviderProps) {
   const bridgeRef = useRef<TailCableBridge>(injectedBridge ?? createDefaultBridge());
@@ -238,6 +249,8 @@ export function TailCableProvider({
   const localeRef = useRef<Locale>(initialPrefs.locale);
   localeRef.current = locale;
   const [theme, setThemeState] = useState<ThemePreference>(initialPrefs.theme);
+  const [autoStartState, setAutoStartState] = useState<boolean>(initialPrefs.autoStart);
+  const autoStartTriggeredRef = useRef(false);
   const [systemDark, setSystemDark] = useState<boolean>(() => {
     if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
       return window.matchMedia("(prefers-color-scheme: dark)").matches;
@@ -357,10 +370,16 @@ export function TailCableProvider({
   }, []);
 
   const persistCurrent = useCallback(
-    (nextLocale: Locale, nextTheme: ThemePreference, nextCfg: NodeStartConfig) => {
+    (
+      nextLocale: Locale,
+      nextTheme: ThemePreference,
+      nextCfg: NodeStartConfig,
+      nextAutoStart: boolean = autoStartState,
+    ) => {
       savePreferences({
         locale: nextLocale,
         theme: nextTheme,
+        autoStart: nextAutoStart,
         transportMode: nextCfg.transportMode,
         hostname: nextCfg.hostname,
         controlMode: nextCfg.controlMode,
@@ -373,7 +392,7 @@ export function TailCableProvider({
         ipcEndpoint: nextCfg.ipcEndpoint,
       });
     },
-    [],
+    [autoStartState],
   );
 
   const resolvedTheme: "dark" | "light" =
@@ -416,6 +435,14 @@ export function TailCableProvider({
     [config, locale, persistCurrent],
   );
 
+  const setAutoStart = useCallback(
+    (next: boolean) => {
+      setAutoStartState(next);
+      persistCurrent(locale, theme, config, next);
+    },
+    [config, locale, persistCurrent, theme],
+  );
+
   const daemonRunning = Boolean(status?.mesh.running);
   const daemonOnline = Boolean(status?.mesh.running && status?.mesh.self_node?.online);
   const loginUrl = status?.mesh.auth_url ?? status?.mesh.self_node?.auth_url ?? startupAuthUrl;
@@ -450,6 +477,7 @@ export function TailCableProvider({
     };
     setLocaleState(DEFAULT_PREFS.locale);
     setThemeState(DEFAULT_PREFS.theme);
+    setAutoStartState(DEFAULT_PREFS.autoStart);
     setConfig(nextCfg);
     savePreferences({ ...DEFAULT_PREFS });
     void bridge.setBridgeConfig("", "");
@@ -710,29 +738,47 @@ export function TailCableProvider({
     [bridge, refreshLanDiscover, refreshRemoteSlots],
   );
 
-  // Initial boot: apply saved CLI/IPC config, fetch host info, doctor, USB list, and status
+  const startNode = useCallback(
+    async (overrideMode?: TransportMode, opts?: { silentToast?: boolean }) => {
+      autoStartTriggeredRef.current = true;
+      const effectiveCfg: NodeStartConfig = overrideMode
+        ? { ...config, transportMode: overrideMode }
+        : config;
+      if (overrideMode && overrideMode !== config.transportMode) {
+        setConfig(effectiveCfg);
+        persistCurrent(locale, theme, effectiveCfg);
+      }
+      setStartingNode(true);
+      setStartupAuthUrl(null);
+      setConfigDirtyWhileRunning(false);
+      try {
+        const res = await bridge.spawnDaemon(effectiveCfg);
+        if (res.binary) setResolvedBinary(res.binary);
+        if (!opts?.silentToast) {
+          pushToast("info", t("toast.nodeStarted"));
+        }
+        // Fast staggered refresh so sub-second LAN/Hybrid startup snaps online immediately
+        window.setTimeout(() => void refreshAll({ silent: true }), 300);
+        window.setTimeout(() => void refreshAll({ silent: true }), 900);
+        window.setTimeout(() => void refreshAll({ silent: true }), 2200);
+      } catch (err) {
+        setStartingNode(false);
+        const msg = err instanceof Error ? err.message : String(err);
+        pushToast("danger", localizeDaemonError(msg, locale));
+      }
+    },
+    [bridge, config, locale, persistCurrent, pushToast, refreshAll, t, theme],
+  );
+
+  // Initial boot: subscribe daemon/fix events first, apply saved CLI/IPC config,
+  // inspect initial status/USB/doctor, and quietly auto-start local node when enabled.
   useEffect(() => {
     let active = true;
     let unsub: (() => void) | null = null;
     let unsubFix: (() => void) | null = null;
 
     const boot = async () => {
-      try {
-        const bin = await bridge.setBridgeConfig(initialPrefs.cliPath, initialPrefs.ipcEndpoint);
-        if (active && bin) setResolvedBinary(bin);
-      } catch {
-        // Ignore on boot.
-      }
-
-      const info = await bridge.getHostInfo().catch(() => null);
-      if (active && info) {
-        setHostInfo(info);
-        if (info.resolved_binary) setResolvedBinary(info.resolved_binary);
-      }
-
-      await Promise.allSettled([refreshAll({ silent: true }), refreshDoctor()]);
-
-      unsub = await bridge.subscribeDaemonEvents({
+      const daemonUnsub = await bridge.subscribeDaemonEvents({
         onLog: () => {
           // Logs handled quietly; startup/auth info arrives via onStartup.
         },
@@ -760,9 +806,14 @@ export function TailCableProvider({
           void refreshAll({ silent: true });
         },
       });
+      if (!active) {
+        daemonUnsub();
+        return;
+      }
+      unsub = daemonUnsub;
 
       if (bridge.subscribeFixEvents) {
-        unsubFix = await bridge.subscribeFixEvents({
+        const fixUnsub = await bridge.subscribeFixEvents({
           onLog: (evt) => {
             if (!active) return;
             setFixLogs((prev) => [...prev.slice(-199), evt]);
@@ -788,6 +839,38 @@ export function TailCableProvider({
             }
           },
         });
+        if (!active) {
+          fixUnsub();
+          return;
+        }
+        unsubFix = fixUnsub;
+      }
+
+      try {
+        const bin = await bridge.setBridgeConfig(initialPrefs.cliPath, initialPrefs.ipcEndpoint);
+        if (active && bin) setResolvedBinary(bin);
+      } catch {
+        // Ignore on boot.
+      }
+
+      const info = await bridge.getHostInfo().catch(() => null);
+      if (active && info) {
+        setHostInfo(info);
+        if (info.resolved_binary) setResolvedBinary(info.resolved_binary);
+      }
+
+      await Promise.allSettled([refreshAll({ silent: true }), refreshDoctor()]);
+
+      const effectiveAutoStart =
+        autoStartProp !== undefined ? autoStartProp : initialPrefs.autoStart;
+      if (
+        active &&
+        !daemonRunningRef.current &&
+        effectiveAutoStart &&
+        !autoStartTriggeredRef.current
+      ) {
+        autoStartTriggeredRef.current = true;
+        await startNode(undefined, { silentToast: true });
       }
     };
 
@@ -844,39 +927,12 @@ export function TailCableProvider({
     });
   }, [selectedPeerHostname, daemonRunning, selectedPeerOnline, refreshRemoteSlots]);
 
-  const startNode = useCallback(
-    async (overrideMode?: TransportMode) => {
-      const effectiveCfg: NodeStartConfig = overrideMode
-        ? { ...config, transportMode: overrideMode }
-        : config;
-      if (overrideMode && overrideMode !== config.transportMode) {
-        setConfig(effectiveCfg);
-        persistCurrent(locale, theme, effectiveCfg);
-      }
-      setStartingNode(true);
-      setStartupAuthUrl(null);
-      setConfigDirtyWhileRunning(false);
-      try {
-        const res = await bridge.spawnDaemon(effectiveCfg);
-        if (res.binary) setResolvedBinary(res.binary);
-        pushToast("info", t("toast.nodeStarted"));
-        // Fast staggered refresh so sub-second LAN/Hybrid startup snaps online immediately
-        window.setTimeout(() => void refreshAll({ silent: true }), 300);
-        window.setTimeout(() => void refreshAll({ silent: true }), 900);
-        window.setTimeout(() => void refreshAll({ silent: true }), 2200);
-      } catch (err) {
-        setStartingNode(false);
-        const msg = err instanceof Error ? err.message : String(err);
-        pushToast("danger", localizeDaemonError(msg, locale));
-      }
-    },
-    [bridge, config, locale, persistCurrent, pushToast, refreshAll, t, theme],
-  );
-
   const stopNode = useCallback(async () => {
+    autoStartTriggeredRef.current = true;
     setBusyAction("stop");
     try {
       await bridge.down();
+      daemonRunningRef.current = false;
       setStartupAuthUrl(null);
       setStartingNode(false);
       setConfigDirtyWhileRunning(false);
@@ -1149,6 +1205,20 @@ export function TailCableProvider({
     [bridge, loginUrl, pushToast, t],
   );
 
+  const openStorageMount = useCallback(
+    async (pathOrUrl: string) => {
+      const target = pathOrUrl.trim();
+      if (!target || !bridge.openStorageMount) return;
+      try {
+        await bridge.openStorageMount(target);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        pushToast("danger", localizeDaemonError(msg, locale));
+      }
+    },
+    [bridge, locale, pushToast],
+  );
+
   const copyText = useCallback(
     async (text: string) => {
       try {
@@ -1192,6 +1262,8 @@ export function TailCableProvider({
     hostInfo,
     hostOs,
     resolvedBinary,
+    autoStart: autoStartState,
+    setAutoStart,
     config,
     updateConfig,
     configDirtyWhileRunning,
@@ -1250,6 +1322,7 @@ export function TailCableProvider({
     attachSlot,
     detachAttachment,
     openLoginUrl,
+    openStorageMount,
     copyText,
   };
 

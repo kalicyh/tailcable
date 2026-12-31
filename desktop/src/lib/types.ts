@@ -6,6 +6,7 @@ export type Locale = "zh-CN" | "en-US";
 export type ThemePreference = "dark" | "light" | "system";
 export type HostOs = "macos" | "windows" | "linux";
 export type TransportMode = "lan" | "hybrid" | "tailscale";
+export type FastPathKind = "serial" | "adb" | "storage";
 
 export type UsbSpeed =
   | "unknown"
@@ -97,6 +98,9 @@ export interface SharedSlotInfo {
   busid?: string | null;
   current_device?: UsbDeviceSummary | null;
   active_lease_holder?: string | null;
+  host_os?: string | null;
+  preferred_fast_path?: FastPathKind | null;
+  storage_volume_name?: string | null;
 }
 
 export interface LocalAttachmentInfo {
@@ -109,6 +113,10 @@ export interface LocalAttachmentInfo {
   local_bridge_addr?: string | null;
   state: SlotState;
   link_warning?: string | null;
+  fast_path?: FastPathKind | null;
+  mount_path?: string | null;
+  volume_name?: string | null;
+  webdav_url?: string | null;
 }
 
 export type LinkPath =

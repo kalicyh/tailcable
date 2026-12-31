@@ -3,6 +3,9 @@
 
 mod bridge;
 
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
 use bridge::{
     build_share_args, detect_local_hostname, extract_error_message, open_url_in_browser,
     try_parse_json, AttachSlotRequest, BridgeConfigUpdate, BridgeState, DoctorFixAction,
@@ -347,6 +350,168 @@ fn open_external_url(url: String) -> Result<(), String> {
     open_url_in_browser(&url)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ValidatedStorageTarget {
+    LocalDir(PathBuf),
+    LoopbackWebDav(String),
+}
+
+fn default_storage_drives_root() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join("TailCable").join("Drives"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|h| !h.is_empty())
+            .map(|h| PathBuf::from(h).join("TailCable").join("Drives"))
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_drive_root(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || bytes.len() > 3 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return false;
+    }
+    bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/'
+}
+
+fn validate_loopback_webdav_url(trimmed: &str) -> Result<String, String> {
+    if trimmed.chars().any(char::is_whitespace) || trimmed.chars().any(char::is_control) {
+        return Err("Refused invalid loopback WebDAV URL.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://127.0.0.1:") else {
+        return Err("Only loopback http://127.0.0.1:<port>/ WebDAV URLs are allowed.".to_string());
+    };
+    let (port_str, suffix) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Loopback WebDAV URL must specify a numeric port.".to_string());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "Loopback WebDAV URL port is out of range.".to_string())?;
+    if port == 0 {
+        return Err("Loopback WebDAV URL port must be non-zero.".to_string());
+    }
+    if !suffix.is_empty() && !suffix.starts_with('/') {
+        return Err("Loopback WebDAV URL has an invalid authority.".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_storage_mount_target(
+    raw: &str,
+    drives_root: Option<&Path>,
+) -> Result<ValidatedStorageTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return Err("Storage mount target is empty or contains invalid characters.".to_string());
+    }
+
+    // URL branch: strictly allow ONLY `http://127.0.0.1:<port>/...`
+    if trimmed.contains("://") || trimmed.to_ascii_lowercase().starts_with("file:") {
+        let safe_url = validate_loopback_webdav_url(trimmed)?;
+        return Ok(ValidatedStorageTarget::LoopbackWebDav(safe_url));
+    }
+
+    // Windows mapped drive root branch (e.g. `Z:\`)
+    #[cfg(target_os = "windows")]
+    if is_windows_drive_root(trimmed) {
+        let drive_letter = trimmed.as_bytes()[0].to_ascii_uppercase() as char;
+        let root_path = PathBuf::from(format!("{drive_letter}:\\"));
+        if !root_path.is_dir() {
+            return Err(format!("Drive {} is not mounted.", root_path.display()));
+        }
+        return Ok(ValidatedStorageTarget::LocalDir(root_path));
+    }
+
+    // Local directory branch: canonical path must exist as a directory STRICTLY inside
+    // `$HOME/TailCable/Drives/` (or `%USERPROFILE%\TailCable\Drives\`).
+    let root = drives_root
+        .ok_or_else(|| "Unable to determine TailCable Drives mount directory.".to_string())?;
+    let canonical_root = std::fs::canonicalize(root).map_err(|_| {
+        format!(
+            "TailCable Drives directory '{}' does not exist yet.",
+            root.display()
+        )
+    })?;
+    let candidate = Path::new(trimmed);
+    let canonical_target = std::fs::canonicalize(candidate)
+        .map_err(|_| format!("Mount directory '{}' does not exist.", candidate.display()))?;
+    if !canonical_target.is_dir() {
+        return Err("Storage mount target is not a directory.".to_string());
+    }
+    if !canonical_target.starts_with(&canonical_root) || canonical_target == canonical_root {
+        return Err("Refused to open path outside TailCable's Drives mount directory.".to_string());
+    }
+
+    Ok(ValidatedStorageTarget::LocalDir(canonical_target))
+}
+
+fn open_validated_storage_target(target: &ValidatedStorageTarget) -> Result<(), String> {
+    match target {
+        ValidatedStorageTarget::LoopbackWebDav(url) => open_url_in_browser(url),
+        ValidatedStorageTarget::LocalDir(dir) => {
+            #[cfg(target_os = "macos")]
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+
+            #[cfg(target_os = "linux")]
+            let status = std::process::Command::new("xdg-open")
+                .arg(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+
+            #[cfg(target_os = "windows")]
+            let status = {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                std::process::Command::new("explorer.exe")
+                    .arg(dir)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+            };
+
+            match status {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) => Err(format!("File manager exited with status {s}")),
+                Err(e) => Err(format!("Failed to open storage folder: {e}")),
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn open_storage_mount(path_or_url: String) -> Result<(), String> {
+    let drives_root = default_storage_drives_root();
+    let validated = validate_storage_mount_target(&path_or_url, drives_root.as_deref())?;
+    open_validated_storage_target(&validated)
+}
+
 #[tauri::command]
 async fn tailcable_lan_discover(
     app: AppHandle,
@@ -643,6 +808,7 @@ pub fn run() {
             tailcable_down,
             tailcable_spawn_daemon,
             open_external_url,
+            open_storage_mount,
             tailcable_lan_discover,
             tailcable_lan_pending,
             tailcable_lan_request_pair,
@@ -665,4 +831,102 @@ pub fn run() {
             state.kill_managed_fix_sync();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_storage_mount_allowlist_accepts_loopback_and_drives_subdir_and_rejects_escapes() {
+        let base = std::env::temp_dir().join(format!(
+            "tailcable-storage-allowlist-{}",
+            std::process::id()
+        ));
+        let drives_root = base.join("TailCable").join("Drives");
+        let vol_dir = drives_root.join("Ventoy");
+        let ssh_dir = base.join(".ssh");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&vol_dir).expect("create volume dir");
+        std::fs::create_dir_all(&ssh_dir).expect("create sibling .ssh dir");
+
+        // Accepts existing directory strictly inside `$HOME/TailCable/Drives/`
+        let accepted =
+            validate_storage_mount_target(&vol_dir.display().to_string(), Some(&drives_root))
+                .expect("should allow volume inside TailCable/Drives");
+        assert_eq!(
+            accepted,
+            ValidatedStorageTarget::LocalDir(std::fs::canonicalize(&vol_dir).unwrap())
+        );
+
+        // Accepts loopback WebDAV URL strictly on 127.0.0.1:<port>
+        assert_eq!(
+            validate_storage_mount_target("http://127.0.0.1:18555/", Some(&drives_root)),
+            Ok(ValidatedStorageTarget::LoopbackWebDav(
+                "http://127.0.0.1:18555/".to_string()
+            ))
+        );
+        assert_eq!(
+            validate_storage_mount_target("http://127.0.0.1:18555/Ventoy/", Some(&drives_root)),
+            Ok(ValidatedStorageTarget::LoopbackWebDav(
+                "http://127.0.0.1:18555/Ventoy/".to_string()
+            ))
+        );
+
+        // Rejects system directories, sibling $HOME/.ssh, traversal, and drives root itself
+        assert!(validate_storage_mount_target("/etc", Some(&drives_root)).is_err());
+        assert!(
+            validate_storage_mount_target(&ssh_dir.display().to_string(), Some(&drives_root))
+                .is_err()
+        );
+        assert!(validate_storage_mount_target(
+            &drives_root.display().to_string(),
+            Some(&drives_root)
+        )
+        .is_err());
+        assert!(validate_storage_mount_target(
+            &format!("{}/../../.ssh", vol_dir.display()),
+            Some(&drives_root)
+        )
+        .is_err());
+
+        // Rejects non-loopback or non-http URLs and authority-spoofing tricks
+        assert!(validate_storage_mount_target("file:///etc/passwd", Some(&drives_root)).is_err());
+        assert!(validate_storage_mount_target("https://evil.com", Some(&drives_root)).is_err());
+        assert!(
+            validate_storage_mount_target("https://127.0.0.1:18555/", Some(&drives_root)).is_err()
+        );
+        assert!(
+            validate_storage_mount_target("http://192.168.1.10:18555/", Some(&drives_root))
+                .is_err()
+        );
+        assert!(
+            validate_storage_mount_target("http://127.0.0.1:80@evil.com/", Some(&drives_root))
+                .is_err()
+        );
+        assert!(validate_storage_mount_target("http://127.0.0.1/", Some(&drives_root)).is_err());
+        assert!(validate_storage_mount_target("http://127.0.0.1:0/", Some(&drives_root)).is_err());
+
+        // Symlink inside Drives pointing outside must be rejected after canonicalization
+        #[cfg(unix)]
+        {
+            let escape_link = drives_root.join("escape");
+            std::os::unix::fs::symlink(&ssh_dir, &escape_link).expect("create escape symlink");
+            assert!(validate_storage_mount_target(
+                &escape_link.display().to_string(),
+                Some(&drives_root)
+            )
+            .is_err());
+        }
+
+        // Windows drive root pattern helper sanity check
+        assert!(is_windows_drive_root("Z:\\"));
+        assert!(is_windows_drive_root("d:/"));
+        assert!(is_windows_drive_root("E:"));
+        assert!(!is_windows_drive_root("C:\\Windows"));
+        assert!(!is_windows_drive_root("\\\\server\\share"));
+        assert!(!is_windows_drive_root("1:\\"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

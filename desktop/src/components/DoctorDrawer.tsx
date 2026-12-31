@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Loader2,
   Play,
@@ -18,7 +20,22 @@ import { localizeDoctorCheck, type I18nKey } from "../lib/i18n";
 import { useTailCable } from "../lib/store";
 import type { DoctorFixAction, DoctorFixPreview } from "../lib/types";
 
-type DoctorTab = "host" | "client";
+type CellTone = "native" | "fastpath" | "blocked";
+
+interface MatrixCell {
+  badge: string;
+  sub?: string;
+  tone: CellTone;
+}
+
+interface MatrixRow {
+  id: string;
+  scenario: string;
+  sub?: string;
+  winLinux: MatrixCell;
+  macHost: MatrixCell;
+  macClient: MatrixCell;
+}
 
 function checkToFixAction(name: string): DoctorFixAction | null {
   switch (name) {
@@ -69,12 +86,128 @@ function prereqReasonKey(reason: string | null | undefined): I18nKey | null {
   }
 }
 
+function buildMatrixRows(zh: boolean): MatrixRow[] {
+  if (zh) {
+    return [
+      {
+        id: "adb",
+        scenario: "Android 调试",
+        sub: "ADB / 投屏",
+        winLinux: { badge: "原生直通", tone: "native" },
+        macHost: { badge: "原生直通", sub: "免驱动", tone: "native" },
+        macClient: { badge: "零虚拟机直通", sub: "自动接 adb", tone: "fastpath" },
+      },
+      {
+        id: "flashing",
+        scenario: "手机刷机",
+        sub: "Fastboot / DFU / EDL / BROM",
+        winLinux: { badge: "原生裸透传", sub: "防断连", tone: "native" },
+        macHost: { badge: "原生裸透传", sub: "免驱动", tone: "native" },
+        macClient: { badge: "内置微虚拟机", sub: "开箱即用", tone: "native" },
+      },
+      {
+        id: "boards",
+        scenario: "开发板调试",
+        sub: "UART 串口 / JTAG / SWD",
+        winLinux: { badge: "原生裸透传", tone: "native" },
+        macHost: { badge: "原生裸透传", sub: "免驱动", tone: "native" },
+        macClient: { badge: "零虚拟机直通", sub: "原生 PTY", tone: "fastpath" },
+      },
+      {
+        id: "storage-rw",
+        scenario: "U 盘 / 移动硬盘",
+        sub: "文件读写",
+        winLinux: { badge: "底层块设备", tone: "native" },
+        macHost: { badge: "自动文件级快通路", sub: "免卸载", tone: "fastpath" },
+        macClient: { badge: "自动挂入访达", sub: "~/TailCable/Drives", tone: "fastpath" },
+      },
+      {
+        id: "storage-format",
+        scenario: "U 盘格式化 / 启动盘",
+        sub: "Rufus / dd",
+        winLinux: { badge: "完整支持", tone: "native" },
+        macHost: { badge: "不支持", sub: "SIP 内核独占", tone: "blocked" },
+        macClient: { badge: "内置微虚拟机", sub: "限 Win/Linux 共享", tone: "native" },
+      },
+      {
+        id: "hid",
+        scenario: "键鼠等 HID 外设",
+        sub: "系统独占外设",
+        winLinux: { badge: "原生支持", tone: "native" },
+        macHost: { badge: "不支持", sub: "SIP 内核独占", tone: "blocked" },
+        macClient: { badge: "内置微虚拟机", sub: "限 Win/Linux 共享", tone: "native" },
+      },
+    ];
+  }
+
+  return [
+    {
+      id: "adb",
+      scenario: "Android Debug",
+      sub: "ADB / scrcpy",
+      winLinux: { badge: "Native", tone: "native" },
+      macHost: { badge: "Native", sub: "Zero drivers", tone: "native" },
+      macClient: { badge: "Zero-VM Fast-Path", sub: "Auto adb devices", tone: "fastpath" },
+    },
+    {
+      id: "flashing",
+      scenario: "Phone Flashing",
+      sub: "Fastboot / DFU / EDL / BROM",
+      winLinux: { badge: "Raw USB", sub: "Sticky reconnect", tone: "native" },
+      macHost: { badge: "Raw USB", sub: "Zero drivers", tone: "native" },
+      macClient: { badge: "Built-in Micro-VM", sub: "Out of the box", tone: "native" },
+    },
+    {
+      id: "boards",
+      scenario: "Dev Boards",
+      sub: "UART Serial / JTAG / SWD",
+      winLinux: { badge: "Raw USB", tone: "native" },
+      macHost: { badge: "Raw USB", sub: "Zero drivers", tone: "native" },
+      macClient: { badge: "Zero-VM Fast-Path", sub: "Native PTY", tone: "fastpath" },
+    },
+    {
+      id: "storage-rw",
+      scenario: "USB Drives & SSDs",
+      sub: "File Read / Write",
+      winLinux: { badge: "Raw Block Device", tone: "native" },
+      macHost: { badge: "File-Level Fast-Path", sub: "No unmount", tone: "fastpath" },
+      macClient: { badge: "Auto Finder Mount", sub: "~/TailCable/Drives", tone: "fastpath" },
+    },
+    {
+      id: "storage-format",
+      scenario: "Format / Boot Disk",
+      sub: "Rufus / dd",
+      winLinux: { badge: "Full Support", tone: "native" },
+      macHost: { badge: "Unsupported", sub: "SIP kernel lock", tone: "blocked" },
+      macClient: { badge: "Built-in Micro-VM", sub: "Win/Linux host", tone: "native" },
+    },
+    {
+      id: "hid",
+      scenario: "HID Peripherals",
+      sub: "Keyboards / Mice",
+      winLinux: { badge: "Native", tone: "native" },
+      macHost: { badge: "Unsupported", sub: "SIP kernel lock", tone: "blocked" },
+      macClient: { badge: "Built-in Micro-VM", sub: "Win/Linux host", tone: "native" },
+    },
+  ];
+}
+
+function cellPillClass(tone: CellTone): string {
+  switch (tone) {
+    case "native":
+      return "bg-emerald-500/14 text-emerald-300 ring-emerald-400/25";
+    case "fastpath":
+      return "bg-sky-500/14 text-sky-300 ring-sky-400/25";
+    case "blocked":
+      return "bg-rose-500/12 text-rose-300/90 ring-rose-400/22";
+  }
+}
+
 export function DoctorDrawer() {
   const {
     t,
     locale,
     hostOs,
-    localDevices,
     activeDrawer,
     setActiveDrawer,
     doctorSummary,
@@ -90,7 +223,14 @@ export function DoctorDrawer() {
     copyText,
   } = useTailCable();
 
-  const [tab, setTab] = useState<DoctorTab>("host");
+  const { hostChecks, clientChecks, hostStatus, clientStatus } = doctorSummary;
+  const hasMissingRequiredDriver =
+    hostStatus === "fail" ||
+    hostStatus === "warn" ||
+    clientStatus === "fail" ||
+    clientStatus === "warn";
+
+  const [runtimeExpanded, setRuntimeExpanded] = useState<boolean>(hasMissingRequiredDriver);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pendingConfirm, setPendingConfirm] = useState<DoctorFixPreview | null>(null);
   const [loadingPreviewFor, setLoadingPreviewFor] = useState<DoctorFixAction | null>(null);
@@ -98,6 +238,28 @@ export function DoctorDrawer() {
     Partial<Record<DoctorFixAction, DoctorFixPreview>>
   >({});
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const allChecks = useMemo(() => {
+    const seen = new Set<string>();
+    const combined: ClassifiedDoctorReport[] = [];
+    for (const item of [...hostChecks, ...clientChecks]) {
+      if (!seen.has(item.name)) {
+        seen.add(item.name);
+        combined.push(item);
+      }
+    }
+    return combined;
+  }, [hostChecks, clientChecks]);
+
+  // Sync accordion default whenever modal opens or missing-driver state changes:
+  // quiet collapsed bar when ready, auto-expanded when a required driver is missing.
+  useEffect(() => {
+    if (activeDrawer === "doctor") {
+      setRuntimeExpanded(hasMissingRequiredDriver);
+    } else {
+      setPendingConfirm(null);
+    }
+  }, [activeDrawer, hasMissingRequiredDriver]);
 
   useEffect(() => {
     if (activeDrawer !== "doctor") return;
@@ -111,24 +273,19 @@ export function DoctorDrawer() {
     return () => window.removeEventListener("keydown", onKey);
   }, [activeDrawer, pendingConfirm, setActiveDrawer]);
 
-  // Auto-scroll live fix log console to newest line
   useEffect(() => {
     if (logBoxRef.current) {
       logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
     }
   }, [fixLogs.length]);
 
-  // Reset confirmation panel when closing the modal
-  useEffect(() => {
-    if (activeDrawer !== "doctor") {
-      setPendingConfirm(null);
-    }
-  }, [activeDrawer]);
-
   if (activeDrawer !== "doctor") return null;
 
-  const { hostChecks, clientChecks, hostStatus, clientStatus } = doctorSummary;
   const zh = locale === "zh-CN";
+  const rows = buildMatrixRows(zh);
+  const isMacHost = hostOs === "macos";
+  const isWinOrLinux = hostOs === "windows" || hostOs === "linux";
+  const osLabel = hostOs === "windows" ? "Windows" : hostOs === "linux" ? "Linux" : "macOS";
 
   const handleCopyText = async (id: string, text: string) => {
     await copyText(text);
@@ -171,24 +328,26 @@ export function DoctorDrawer() {
     await runDoctorFix(action);
   };
 
-  // Detect visible USB count from live list or IOKit summary for a crisp single-hero macOS message
-  const iokitCheck = hostChecks.find(
-    (c) => c.name === "macos.host.iokit_usb" || c.name === "macos.iokit_usb",
+  const renderCell = (cell: MatrixCell, highlighted: boolean) => (
+    <td
+      className={`px-3 py-2.5 align-top ${
+        highlighted ? "bg-sky-500/[0.045]" : ""
+      }`}
+    >
+      <div className="flex flex-col items-start gap-0.5">
+        <span
+          className={`inline-flex rounded-full px-2 py-0.5 text-[10.5px] font-medium ring-1 ${cellPillClass(cell.tone)}`}
+        >
+          {cell.badge}
+        </span>
+        {cell.sub && (
+          <span className="pl-0.5 text-[10.5px] text-[var(--ink-muted)]">{cell.sub}</span>
+        )}
+      </div>
+    </td>
   );
-  const countFromSummary = iokitCheck?.summary.match(/(\d+)\s+device/i)?.[1];
-  const visibleUsbCount =
-    localDevices.length > 0
-      ? localDevices.length
-      : countFromSummary
-        ? Number(countFromSummary)
-        : 0;
 
-  // On macOS when there is only the single IOKit Host check and it is OK, avoid repeating
-  // the exact same explanation in both a hero card and a redundant list row underneath.
-  const isSingleMacosHostReady =
-    hostOs === "macos" && hostStatus === "ok" && hostChecks.length <= 1;
-
-  const renderHairlineRow = (check: ClassifiedDoctorReport) => {
+  const renderRuntimeRow = (check: ClassifiedDoctorReport) => {
     const localized = localizeDoctorCheck(check, locale);
     const fixAction = checkToFixAction(check.name);
     const fallbackCmd = extractRemediationCommand(check.remediation);
@@ -229,43 +388,39 @@ export function DoctorDrawer() {
     const showConsole = Boolean(
       fixAction && (isRunningThis || actionLogs.length > 0 || actionExit !== null),
     );
-
     const prereqKey = isConfirmOpen ? prereqReasonKey(pendingConfirm?.unavailableReason) : null;
 
     return (
       <div
         key={check.name}
         data-testid={`doctor-item-${check.name}`}
-        className="py-3.5 first:pt-1 last:pb-1"
+        className="py-3 first:pt-1 last:pb-1"
       >
-        <div className="flex items-start gap-3">
+        <div className="flex items-start gap-2.5">
           <StatusIcon className={`mt-0.5 h-4 w-4 shrink-0 ${iconColor}`} />
           <div className="min-w-0 flex-1">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+              <span className="text-[12.5px] font-medium text-[var(--ink-primary)]">
                 {localized.title}
               </span>
               <span
-                className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium ring-1 ${pillClasses}`}
+                className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 ${pillClasses}`}
               >
                 {pillLabel}
               </span>
             </div>
-            <p className="mt-1 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
+            <p className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
               {localized.summary}
             </p>
 
-            {/* Allowlisted Assisted Fix Action Bar (never shows broken relative ./scripts/...) */}
             {!isOk && fixAction && (
-              <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <div className="mt-2 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
                   data-testid={`fix-action-${check.name}`}
-                  disabled={
-                    Boolean(activeFixAction) || loadingPreviewFor === fixAction
-                  }
+                  disabled={Boolean(activeFixAction) || loadingPreviewFor === fixAction}
                   onClick={() => void handleOpenConfirm(fixAction)}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-sky-500/85 px-3 py-1 text-[11.5px] font-semibold text-slate-950 transition-all hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-sky-500/85 px-3 py-1 text-[11px] font-semibold text-slate-950 transition-all hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {loadingPreviewFor === fixAction ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
@@ -296,10 +451,9 @@ export function DoctorDrawer() {
               </div>
             )}
 
-            {/* Non-allowlisted check remediation fallback (only when not a broken relative script) */}
             {!isOk && !fixAction && fallbackCmd && !isBrokenRelativeScript && (
-              <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl bg-black/20 px-3 py-1.5 ring-1 ring-white/[0.08]">
-                <code className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-sky-200 select-text">
+              <div className="mt-2 flex items-center justify-between gap-2 rounded-xl bg-black/20 px-3 py-1.5 ring-1 ring-white/[0.08]">
+                <code className="min-w-0 flex-1 truncate font-mono text-[11px] text-sky-200 select-text">
                   {fallbackCmd}
                 </code>
                 <button
@@ -323,21 +477,18 @@ export function DoctorDrawer() {
               </div>
             )}
 
-            {/* Explicit Confirmation Card */}
             {isConfirmOpen && pendingConfirm && (
               <div
                 data-testid="doctor-fix-confirm"
-                className="mt-3 space-y-2.5 rounded-2xl bg-white/[0.05] p-3.5 ring-1 ring-sky-400/30"
+                className="mt-2.5 space-y-2 rounded-2xl bg-white/[0.05] p-3 ring-1 ring-sky-400/30"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[12px] font-semibold text-[var(--ink-primary)]">
-                    {t("doctor.fixConfirmTitle")}
-                  </span>
+                <div className="text-[12px] font-semibold text-[var(--ink-primary)]">
+                  {t("doctor.fixConfirmTitle")}
                 </div>
 
                 {pendingConfirm.commandDisplay && (
                   <div className="space-y-1">
-                    <div className="text-[11px] text-[var(--ink-muted)]">
+                    <div className="text-[10.5px] text-[var(--ink-muted)]">
                       {t("doctor.fixCommandLabel")}
                     </div>
                     <div className="rounded-xl bg-black/30 px-3 py-2 font-mono text-[11px] break-all text-sky-200 ring-1 ring-white/10 select-text">
@@ -392,11 +543,10 @@ export function DoctorDrawer() {
               </div>
             )}
 
-            {/* Compact Live Log Console */}
             {showConsole && (
               <div
                 data-testid="doctor-fix-console"
-                className="mt-3 overflow-hidden rounded-2xl bg-black/35 ring-1 ring-white/12"
+                className="mt-2.5 overflow-hidden rounded-2xl bg-black/35 ring-1 ring-white/12"
               >
                 <div className="flex items-center justify-between border-b border-white/[0.08] px-3 py-1.5 text-[11px]">
                   <div className="flex items-center gap-1.5 text-[var(--ink-secondary)]">
@@ -440,7 +590,7 @@ export function DoctorDrawer() {
                 </div>
                 <div
                   ref={logBoxRef}
-                  className="max-h-[152px] overflow-y-auto px-3 py-2 font-mono text-[10.5px] leading-relaxed select-text"
+                  className="max-h-[144px] overflow-y-auto px-3 py-2 font-mono text-[10.5px] leading-relaxed select-text"
                 >
                   {actionLogs.length === 0 ? (
                     <div className="text-[var(--ink-muted)]">...</div>
@@ -467,21 +617,6 @@ export function DoctorDrawer() {
     );
   };
 
-  const hostDot =
-    hostStatus === "ok"
-      ? "bg-emerald-400"
-      : hostStatus === "warn"
-        ? "bg-amber-400"
-        : "bg-rose-400";
-  const clientDot =
-    clientStatus === "ok"
-      ? "bg-emerald-400"
-      : clientStatus === "fastpath"
-        ? "bg-sky-400"
-        : clientStatus === "warn"
-          ? "bg-amber-400"
-          : "bg-rose-400";
-
   return (
     <div
       className="fixed inset-0 z-40 flex items-center justify-center bg-[var(--drawer-backdrop)] p-6 backdrop-blur-[6px] sm:p-8"
@@ -492,167 +627,239 @@ export function DoctorDrawer() {
         role="dialog"
         aria-label={t("doctor.title")}
         onClick={(e) => e.stopPropagation()}
-        className="glass-modal animate-modal-in flex max-h-[calc(100vh-72px)] w-full max-w-[500px] flex-col overflow-hidden rounded-[24px]"
+        className="glass-modal animate-modal-in flex max-h-[calc(100vh-72px)] w-full max-w-[680px] flex-col overflow-hidden rounded-[24px]"
       >
-        {/* Pinned Modal Header */}
+        {/* Pinned Header */}
         <div
           data-testid="doctor-modal-header"
-          className="shrink-0 flex items-center justify-between px-6 pb-3 pt-5"
+          className="shrink-0 flex items-start justify-between gap-4 px-6 pb-4 pt-5"
         >
-          <div>
+          <div className="min-w-0">
             <h2 className="text-[16px] font-semibold tracking-tight text-[var(--ink-primary)]">
               {t("doctor.title")}
             </h2>
-            <p className="mt-0.5 text-[12px] text-[var(--ink-muted)]">{t("doctor.subtitle")}</p>
+            <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--ink-muted)]">
+              {t("doctor.subtitle")}
+            </p>
           </div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              aria-label={t("doctor.recheck")}
-              title={t("doctor.recheck")}
-              onClick={() => void refreshDoctor()}
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[var(--ink-muted)] transition-colors hover:bg-white/10 hover:text-[var(--ink-primary)]"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${loadingDoctor ? "animate-spin text-sky-400" : ""}`}
-              />
-            </button>
-            <button
-              type="button"
-              aria-label={t("popover.close")}
-              onClick={() => setActiveDrawer(null)}
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-[var(--ink-muted)] transition-colors hover:bg-white/10 hover:text-[var(--ink-primary)]"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
+          <button
+            type="button"
+            aria-label={t("popover.close")}
+            onClick={() => setActiveDrawer(null)}
+            className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--ink-muted)] transition-colors hover:bg-white/10 hover:text-[var(--ink-primary)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
 
-        {/* Pinned Segmented Role Switch */}
-        <div className="shrink-0 px-6 pb-4">
-          <div className="grid grid-cols-2 gap-1 rounded-2xl bg-black/20 p-1 ring-1 ring-[var(--glass-border)]">
-            <button
-              type="button"
-              data-testid="doctor-tab-host"
-              onClick={() => setTab("host")}
-              className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl py-2 text-[12.5px] font-medium transition-all ${
-                tab === "host"
-                  ? "bg-white/[0.12] text-[var(--ink-primary)] shadow-sm ring-1 ring-white/15"
-                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              }`}
-            >
-              <span className={`h-1.5 w-1.5 rounded-full ${hostDot}`} />
-              <span>{zh ? "本机共享（给别人用）" : "Host Share (A → B)"}</span>
-            </button>
-            <button
-              type="button"
-              data-testid="doctor-tab-client"
-              onClick={() => setTab("client")}
-              className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl py-2 text-[12.5px] font-medium transition-all ${
-                tab === "client"
-                  ? "bg-white/[0.12] text-[var(--ink-primary)] shadow-sm ring-1 ring-white/15"
-                  : "text-[var(--ink-muted)] hover:text-[var(--ink-primary)]"
-              }`}
-            >
-              <span className={`h-1.5 w-1.5 rounded-full ${clientDot}`} />
-              <span>{zh ? "远程接收（在本机刷机）" : "Client Receive (B ← A)"}</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Scrollable Tab Content */}
+        {/* Scrollable Matrix + Interop + Quiet Collapsible Runtime Accordion */}
         <div
           data-testid="doctor-modal-body"
-          className="min-h-0 flex-1 overflow-y-auto px-6 pb-6"
+          className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 pb-6"
         >
-          {hostChecks.length === 0 && clientChecks.length === 0 ? (
-            <div className="py-6 text-center text-[13px] text-[var(--ink-secondary)]">
-              {t("doctor.noChecks")}
-            </div>
-          ) : tab === "host" ? (
-            <section data-testid="doctor-section-host" className="space-y-4">
-              {/* Single calm hero card — zero duplicate descriptions */}
-              <div
-                className={`rounded-2xl p-5 ring-1 ${
-                  hostStatus === "ok"
-                    ? "bg-emerald-500/[0.11] ring-emerald-400/25 shadow-[0_0_36px_-14px_rgba(52,211,153,0.45)]"
-                    : "bg-amber-500/[0.11] ring-amber-400/25"
-                }`}
-              >
-                <div className="flex items-start gap-3.5">
-                  <div
-                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl ${
-                      hostStatus === "ok"
-                        ? "bg-emerald-500/20 text-emerald-300"
-                        : "bg-amber-500/20 text-amber-300"
+          {/* 1. Primary Hairline Liquid Glass Support Matrix Table */}
+          <div className="overflow-x-auto rounded-2xl bg-white/[0.03] ring-1 ring-[var(--glass-border)]">
+            <table
+              data-testid="support-matrix-table"
+              className="w-full min-w-[560px] border-collapse text-left"
+            >
+              <thead>
+                <tr className="border-b border-[var(--glass-border)] text-[11.5px]">
+                  <th className="px-3.5 py-3 font-semibold text-[var(--ink-secondary)]">
+                    {t("doctor.colDevice")}
+                  </th>
+                  <th
+                    className={`px-3 py-3 font-semibold text-[var(--ink-primary)] ${
+                      isWinOrLinux ? "bg-sky-500/[0.06]" : ""
                     }`}
                   >
-                    {hostStatus === "ok" ? (
-                      <CheckCircle2 className="h-5 w-5" />
-                    ) : (
-                      <AlertCircle className="h-5 w-5" />
-                    )}
-                  </div>
-                  <div className="min-w-0">
-                    <div
-                      className={`text-[14.5px] font-semibold ${
-                        hostStatus === "ok" ? "text-emerald-300" : "text-amber-200"
-                      }`}
-                    >
-                      {hostStatus === "ok"
-                        ? t("doctor.hostReadyHero")
-                        : t("doctor.hostNeedsAttention")}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span>{t("doctor.colWinLinux")}</span>
+                      {isWinOrLinux && (
+                        <span
+                          data-testid="matrix-current-os-pill"
+                          className="rounded-full bg-sky-500/20 px-1.5 py-[1px] text-[9.5px] font-medium text-sky-300 ring-1 ring-sky-400/35"
+                        >
+                          {t("doctor.currentOsTag")}
+                        </span>
+                      )}
                     </div>
-                    <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
-                      {hostStatus === "ok"
-                        ? hostOs === "macos"
-                          ? zh
-                            ? `原生 IOKit 已识别 ${visibleUsbCount} 台本机 USB 设备，无需虚拟机或任何驱动，直接拖拽即可共享给 Windows / Linux。`
-                            : `Native IOKit detected ${visibleUsbCount} local USB device(s). Drag and share straight to Windows or Linux — zero VM or extra drivers required.`
-                          : t("doctor.hostGenericReadyCopy")
-                        : t("doctor.hostNeedsAttentionCopy")}
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              {/* Only render distinct per-driver rows on platforms with multiple/actionable Host checks */}
-              {!isSingleMacosHostReady && hostChecks.length > 0 && (
-                <div className="divide-y divide-[var(--glass-border)]">
-                  {hostChecks.map(renderHairlineRow)}
-                </div>
-              )}
-            </section>
-          ) : (
-            <section data-testid="doctor-section-client" className="space-y-3">
-              {/* When all macOS Client Receive checks (including bundled Micro-VM) are ready, show crisp emerald out-of-the-box hero */}
-              {hostOs === "macos" && clientStatus === "ok" && (
-                <div
-                  data-testid="doctor-client-bundled-ready"
-                  className="rounded-2xl bg-emerald-500/[0.11] p-4 ring-1 ring-emerald-400/25 shadow-[0_0_32px_-14px_rgba(52,211,153,0.45)]"
-                >
-                  <div className="flex items-start gap-3">
-                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-300">
-                      <CheckCircle2 className="h-4.5 w-4.5" />
+                    <div className="mt-0.5 text-[10.5px] font-normal text-[var(--ink-muted)]">
+                      {t("doctor.colWinLinuxSub")}
                     </div>
-                    <div className="min-w-0">
-                      <div className="text-[13.5px] font-semibold text-emerald-300">
-                        {t("doctor.clientBundledReadyHero")}
+                  </th>
+                  <th
+                    className={`px-3 py-3 font-semibold text-[var(--ink-primary)] ${
+                      isMacHost ? "bg-sky-500/[0.06]" : ""
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span>{t("doctor.colMacHost")}</span>
+                      {isMacHost && (
+                        <span
+                          data-testid="matrix-current-os-pill"
+                          className="rounded-full bg-sky-500/20 px-1.5 py-[1px] text-[9.5px] font-medium text-sky-300 ring-1 ring-sky-400/35"
+                        >
+                          {t("doctor.currentOsTag")}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] font-normal text-[var(--ink-muted)]">
+                      {t("doctor.colMacHostSub")}
+                    </div>
+                  </th>
+                  <th
+                    className={`px-3 py-3 font-semibold text-[var(--ink-primary)] ${
+                      isMacHost ? "bg-sky-500/[0.06]" : ""
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span>{t("doctor.colMacClient")}</span>
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] font-normal text-[var(--ink-muted)]">
+                      {t("doctor.colMacClientSub")}
+                    </div>
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--glass-border)]">
+                {rows.map((row) => (
+                  <tr
+                    key={row.id}
+                    data-testid={`matrix-row-${row.id}`}
+                    className="transition-colors hover:bg-white/[0.02]"
+                  >
+                    <td className="px-3.5 py-2.5 align-top">
+                      <div className="text-[12px] font-medium text-[var(--ink-primary)]">
+                        {row.scenario}
                       </div>
-                      <p className="mt-1 text-[12px] leading-relaxed text-[var(--ink-secondary)]">
-                        {t("doctor.clientBundledReadyCopy")}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              )}
+                      {row.sub && (
+                        <div className="mt-0.5 text-[10.5px] text-[var(--ink-muted)]">
+                          {row.sub}
+                        </div>
+                      )}
+                    </td>
+                    {renderCell(row.winLinux, isWinOrLinux)}
+                    {renderCell(row.macHost, isMacHost)}
+                    {renderCell(row.macClient, isMacHost)}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
 
-              {/* Clean frameless Apple-style hairline-separated rows (NO redundant fastpath banner or nested boxes) */}
-              <div className="divide-y divide-[var(--glass-border)]">
-                {clientChecks.map(renderHairlineRow)}
+          {/* 2. Compact Cross-OS Interop Summary Strip */}
+          <div
+            data-testid="support-matrix-interop"
+            className="grid grid-cols-1 gap-2.5 sm:grid-cols-3"
+          >
+            <div className="rounded-2xl bg-white/[0.035] px-3.5 py-2.5 ring-1 ring-[var(--glass-border)]">
+              <div className="text-[11.5px] font-semibold text-sky-300">Mac ↔ Mac</div>
+              <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                {zh
+                  ? "手机与开发板免驱直连，U 盘自动文件级互挂，底层刷机走内置微虚拟机。"
+                  : "Driverless phones & boards, auto file-level USB drives, built-in Micro-VM for raw flashing."}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-white/[0.035] px-3.5 py-2.5 ring-1 ring-[var(--glass-border)]">
+              <div className="text-[11.5px] font-semibold text-emerald-300">Mac ↔ Win/Linux</div>
+              <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                {zh
+                  ? "全协议双向互通；Win/Linux 共享的 U 盘与键鼠可在 Mac 通过微虚拟机完整访问。"
+                  : "Full two-way interop; Win/Linux USB drives & HID work on Mac via built-in Micro-VM."}
+              </p>
+            </div>
+            <div className="rounded-2xl bg-white/[0.035] px-3.5 py-2.5 ring-1 ring-[var(--glass-border)]">
+              <div className="text-[11.5px] font-semibold text-emerald-300">Win ↔ Linux</div>
+              <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                {zh
+                  ? "双端虚拟 USB 驱动原生裸透传，支持全类型外设、跨模式刷机与启动盘烧录。"
+                  : "Native raw USB passthrough both ways — all devices, cross-mode flashing & disk imaging."}
+              </p>
+            </div>
+          </div>
+
+          {/* 3. Quiet Collapsible Footer Accordion — Local Runtime / Driver Status */}
+          <div
+            data-testid="runtime-accordion"
+            className={`overflow-hidden rounded-2xl ring-1 transition-colors ${
+              hasMissingRequiredDriver
+                ? "bg-amber-500/[0.08] ring-amber-400/30"
+                : "bg-emerald-500/[0.07] ring-emerald-400/22"
+            }`}
+          >
+            <button
+              type="button"
+              data-testid="runtime-accordion-toggle"
+              aria-expanded={runtimeExpanded}
+              onClick={() => setRuntimeExpanded((prev) => !prev)}
+              className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-white/[0.03]"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                {hasMissingRequiredDriver ? (
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-300" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+                )}
+                <span
+                  className={`truncate text-[12px] font-medium ${
+                    hasMissingRequiredDriver ? "text-amber-200" : "text-emerald-200"
+                  }`}
+                >
+                  {hasMissingRequiredDriver
+                    ? t("doctor.runtimeAttention")
+                    : isMacHost
+                      ? t("doctor.runtimeReadyMacos")
+                      : t("doctor.runtimeReadyGeneric", { os: osLabel })}
+                </span>
               </div>
-            </section>
-          )}
+              <span className="flex shrink-0 items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+                <span>
+                  {runtimeExpanded ? t("doctor.runtimeCollapse") : t("doctor.runtimeExpand")}
+                </span>
+                {runtimeExpanded ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </span>
+            </button>
+
+            {runtimeExpanded && (
+              <div
+                data-testid="runtime-accordion-body"
+                className="border-t border-[var(--glass-border)] px-4 pb-3.5 pt-2.5"
+              >
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                    {t("doctor.runtimeSectionTitle")}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="runtime-recheck-btn"
+                    aria-label={t("doctor.recheck")}
+                    title={t("doctor.recheck")}
+                    onClick={() => void refreshDoctor()}
+                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-[var(--ink-muted)] transition-colors hover:bg-white/10 hover:text-[var(--ink-primary)]"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${loadingDoctor ? "animate-spin text-sky-400" : ""}`}
+                    />
+                  </button>
+                </div>
+
+                {allChecks.length === 0 ? (
+                  <div className="py-3 text-center text-[12px] text-[var(--ink-secondary)]">
+                    {t("doctor.noChecks")}
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[var(--glass-border)]">
+                    {allChecks.map(renderRuntimeRow)}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

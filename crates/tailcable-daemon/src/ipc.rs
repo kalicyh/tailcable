@@ -11,7 +11,8 @@ use tailcable_net::{
     PendingLanPairRequest,
 };
 use tailcable_proto::{
-    AccessPolicy, PhysicalSlotId, ShareMode, SharedSlotInfo, SlotState, UsbDeviceSummary,
+    AccessPolicy, FastPathKind, PhysicalSlotId, ShareMode, SharedSlotInfo, SlotState,
+    UsbDeviceSummary,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -76,6 +77,14 @@ pub struct LocalAttachmentInfo {
     pub state: SlotState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_path: Option<FastPathKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_url: Option<String>,
 }
 
 /// Commands issued by `tailcable-cli` (or GUI/Web UI) to the local `tailcable-daemon`.

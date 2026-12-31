@@ -11,7 +11,7 @@ const ZH = {
   "topbar.openLogin": "前往授权登录",
   "topbar.soloHint": "本机独立视图 · 等待另一台电脑入网",
   "topbar.refresh": "刷新设备与网络状态",
-  "topbar.doctor": "环境体检",
+  "topbar.doctor": "支持矩阵",
   "topbar.settings": "设置",
   "topbar.peerCount": "{count} 台在线",
   "topbar.peerOfflineTag": "离线",
@@ -48,6 +48,9 @@ const ZH = {
   "canvas.badgeFromLocal": "来自本机 · 物理口锁定",
   "canvas.badgeAttachedLocal": "远程接入 · 防断连",
   "canvas.badgeAdbFastpath": "ADB 原生直通 · {addr}",
+  "canvas.badgeStorageFastpath": "U 盘直挂 · {volume}",
+  "canvas.badgeStorageReady": "U 盘快通路 · 已就绪",
+  "canvas.badgeRemoteStorageHint": "文件级直挂",
   "canvas.badgeReenumerating": "模式切换重连中...",
   "canvas.badgeSharedAny": "已共享 · 等待接入",
   "canvas.tunnelLanDirect": "局域网直连",
@@ -57,6 +60,7 @@ const ZH = {
   "canvas.tunnelOffline": "未连接",
   "canvas.derpTooltip": "当前经过中继节点转发，大镜像刷机可能较慢或超时，建议检查双方 NAT 环境以建立直连。",
   "canvas.dragTipFooter": "拖拽设备图标即可跨电脑共享或接入 · 单击查看物理口详情",
+  "canvas.platformMatrixBtn": "查看各系统支持矩阵",
 
   // Device Popover
   "popover.vidPid": "VID:PID",
@@ -78,12 +82,34 @@ const ZH = {
   "popover.close": "关闭",
   "popover.adbFastpathPill": "ADB 原生直通 · {addr}",
   "popover.adbCopyConnect": "复制 adb connect {addr}",
+  "popover.storageFastpathPill": "U 盘文件级直挂 · {volume}",
+  "popover.storageWebdavFallbackPill": "U 盘 WebDAV 快通路",
+  "popover.storageMountPath": "本地挂载路径",
+  "popover.storageWebdavUrl": "本地 WebDAV 地址",
+  "popover.storageOpenFinder": "在访达中打开",
+  "popover.storageOpenExplorer": "打开位置",
+  "popover.storageCopyPath": "复制路径",
+  "popover.storageCopyUrl": "复制地址",
   "popover.derpWarn": "当前通过 DERP 中继传输，刷机可能较慢",
 
-  // Doctor Drawer (Role-split, 100% localized natural Chinese)
-  "doctor.title": "环境体检",
-  "doctor.subtitle": "按「共享端」与「接收端」独立评估，无需安装多余驱动",
-  "doctor.recheck": "重新体检",
+  // Support Matrix & Local Runtime Modal
+  "doctor.title": "跨系统支持矩阵",
+  "doctor.subtitle": "一眼看清 Windows / Linux / macOS 共享与接收能力（macOS 快通路与微虚拟机已内置）",
+  "doctor.recheck": "重新检测运行环境",
+  "doctor.runtimeReadyMacos": "本机运行环境已就绪（macOS · 全内置开箱即用）",
+  "doctor.runtimeReadyGeneric": "本机运行环境已就绪（{os} · 驱动完整）",
+  "doctor.runtimeAttention": "本机运行环境缺少必需驱动（点击展开配置）",
+  "doctor.runtimeSectionTitle": "本机运行环境与驱动状态",
+  "doctor.runtimeExpand": "展开状态",
+  "doctor.runtimeCollapse": "收起状态",
+  "doctor.colDevice": "设备 / 场景",
+  "doctor.colWinLinux": "Windows / Linux",
+  "doctor.colWinLinuxSub": "共享 & 接收",
+  "doctor.colMacHost": "macOS 共享端",
+  "doctor.colMacHostSub": "给别人用",
+  "doctor.colMacClient": "macOS 接收端",
+  "doctor.colMacClientSub": "在本机用",
+  "doctor.currentOsTag": "当前系统",
   "doctor.hostSectionTitle": "作为共享端",
   "doctor.hostSectionBadge": "Host A · 把本机设备给别人用",
   "doctor.hostReadyHero": "共享端已就绪",
@@ -127,10 +153,10 @@ const ZH = {
   "doctor.fixPrereqScript": "未在应用包内找到微虚拟机镜像构建脚本，请重新安装完整版 TailCable.app。",
   "doctor.fixPrereqWinget": "未检测到 winget，请先安装应用安装程序（App Installer）或手动安装 usbipd-win。",
   "doctor.fixPrereqPkexec": "未检测到 pkexec，请复制下方命令在终端使用 sudo 加载 vhci_hcd 模块。",
-  "doctor.fixToastSuccess": "环境组件配置已完成，已自动刷新体检结果",
+  "doctor.fixToastSuccess": "环境组件配置已完成，已自动刷新运行环境状态",
   "doctor.fixToastCancelled": "已终止正在执行的配置任务",
   "doctor.fixToastFailed": "配置执行失败：{reason}",
-  "doctor.noChecks": "暂未获取到体检项，请确认 tailcable CLI 已正确配置。",
+  "doctor.noChecks": "暂未获取到本机运行环境状态，请确认 tailcable CLI 已正确配置。",
   "doctor.legendHost": "共享端",
   "doctor.legendClient": "接收端",
 
@@ -169,6 +195,8 @@ const ZH = {
   "settings.ports": "网络端口",
   "settings.controlPort": "控制面端口",
   "settings.dataPort": "数据面端口",
+  "settings.autoStart": "启动软件时自动开启节点",
+  "settings.autoStartHint": "打开 TailCable 后自动连接局域网与异地节点，无需手动点击启动",
   "settings.ephemeral": "临时节点 (--ephemeral)",
   "settings.ephemeralHint": "退出离线后自动从 Tailnet 设备列表移除",
   "settings.noVhci": "仅作为共享端 (--no-vhci)",
@@ -250,7 +278,7 @@ const EN: Record<I18nKey, string> = {
   "topbar.openLogin": "Sign In",
   "topbar.soloHint": "Local View · Waiting for another computer to join",
   "topbar.refresh": "Refresh devices and network status",
-  "topbar.doctor": "Environment Doctor",
+  "topbar.doctor": "Support Matrix",
   "topbar.settings": "Settings",
   "topbar.peerCount": "{count} online",
   "topbar.peerOfflineTag": "Offline",
@@ -285,6 +313,9 @@ const EN: Record<I18nKey, string> = {
   "canvas.badgeFromLocal": "From Local · Port-Sticky",
   "canvas.badgeAttachedLocal": "Remote Attached · Sticky",
   "canvas.badgeAdbFastpath": "Native ADB · {addr}",
+  "canvas.badgeStorageFastpath": "Drive Mounted · {volume}",
+  "canvas.badgeStorageReady": "Storage Fast-Path · Ready",
+  "canvas.badgeRemoteStorageHint": "File-Level Mount",
   "canvas.badgeReenumerating": "Re-enumerating...",
   "canvas.badgeSharedAny": "Shared · Waiting",
   "canvas.tunnelLanDirect": "LAN Direct",
@@ -294,6 +325,7 @@ const EN: Record<I18nKey, string> = {
   "canvas.tunnelOffline": "Disconnected",
   "canvas.derpTooltip": "Traffic is relayed through DERP. Large firmware flashes may be slower or time out; check NAT/firewall for Direct P2P.",
   "canvas.dragTipFooter": "Drag device icons across computers to share or attach · Click for port details",
+  "canvas.platformMatrixBtn": "View Platform Support Matrix",
 
   "popover.vidPid": "VID:PID",
   "popover.physicalSlot": "Physical Port",
@@ -314,11 +346,33 @@ const EN: Record<I18nKey, string> = {
   "popover.close": "Close",
   "popover.adbFastpathPill": "Native ADB Fast-Path · {addr}",
   "popover.adbCopyConnect": "Copy adb connect {addr}",
+  "popover.storageFastpathPill": "File-Level Drive · {volume}",
+  "popover.storageWebdavFallbackPill": "WebDAV Storage Fast-Path",
+  "popover.storageMountPath": "Mount Path",
+  "popover.storageWebdavUrl": "Local WebDAV URL",
+  "popover.storageOpenFinder": "Open in Finder",
+  "popover.storageOpenExplorer": "Open Location",
+  "popover.storageCopyPath": "Copy Path",
+  "popover.storageCopyUrl": "Copy URL",
   "popover.derpWarn": "Relayed via DERP — flashing may be slower",
 
-  "doctor.title": "Environment Doctor",
-  "doctor.subtitle": "Separated by Host Share vs Client Receive — install only what you need",
-  "doctor.recheck": "Re-check",
+  "doctor.title": "Cross-Platform Support Matrix",
+  "doctor.subtitle": "Host Share & Client Receive capabilities across Windows, Linux & macOS (macOS fast-paths & Micro-VM built in)",
+  "doctor.recheck": "Re-check Runtime",
+  "doctor.runtimeReadyMacos": "Local runtime ready (macOS · All built-in, zero setup)",
+  "doctor.runtimeReadyGeneric": "Local runtime ready ({os} · Drivers OK)",
+  "doctor.runtimeAttention": "Required driver missing on this computer (expand to configure)",
+  "doctor.runtimeSectionTitle": "Local Runtime & Driver Status",
+  "doctor.runtimeExpand": "Show Details",
+  "doctor.runtimeCollapse": "Hide Details",
+  "doctor.colDevice": "Device / Scenario",
+  "doctor.colWinLinux": "Windows / Linux",
+  "doctor.colWinLinuxSub": "Host & Client",
+  "doctor.colMacHost": "macOS Host",
+  "doctor.colMacHostSub": "Host Share",
+  "doctor.colMacClient": "macOS Client",
+  "doctor.colMacClientSub": "Client Receive",
+  "doctor.currentOsTag": "Current",
   "doctor.hostSectionTitle": "Host Share",
   "doctor.hostSectionBadge": "Host A · Share this computer's USB out",
   "doctor.hostReadyHero": "Host Share Ready",
@@ -362,10 +416,10 @@ const EN: Record<I18nKey, string> = {
   "doctor.fixPrereqScript": "Bundled Micro-VM build script was not found inside TailCable.app.",
   "doctor.fixPrereqWinget": "winget was not found. Install App Installer or install usbipd-win manually.",
   "doctor.fixPrereqPkexec": "pkexec was not found. Copy the command below and run it in a terminal with sudo.",
-  "doctor.fixToastSuccess": "Setup completed — refreshed Environment Doctor",
+  "doctor.fixToastSuccess": "Setup completed — refreshed local runtime status",
   "doctor.fixToastCancelled": "Cancelled setup task",
   "doctor.fixToastFailed": "Setup failed: {reason}",
-  "doctor.noChecks": "No diagnostic checks returned. Check your tailcable CLI path in Settings.",
+  "doctor.noChecks": "No local runtime checks returned. Check your tailcable CLI path in Settings.",
   "doctor.legendHost": "Host Share",
   "doctor.legendClient": "Client Receive",
 
@@ -403,6 +457,8 @@ const EN: Record<I18nKey, string> = {
   "settings.ports": "Network Ports",
   "settings.controlPort": "Control Port",
   "settings.dataPort": "Data Port",
+  "settings.autoStart": "Auto-start node on launch",
+  "settings.autoStartHint": "Automatically start your local TailCable node when opening the app",
   "settings.ephemeral": "Ephemeral Node (--ephemeral)",
   "settings.ephemeralHint": "Automatically removed from your Tailnet when offline",
   "settings.noVhci": "Host-Share Only (--no-vhci)",
@@ -539,14 +595,14 @@ export function localizeDoctorCheck(
     case "macos.client.fastpath":
       return zh
         ? {
-            title: "串口 / ADB 原生直通（零虚拟机）",
+            title: "串口 / ADB / U 盘原生快通路（零虚拟机）",
             summary:
-              "已就绪：可在本机直接免虚拟机使用远端 UART 串口 PTY 与 ADB 调试连接。",
+              "已就绪：可在本机免虚拟机直接使用远端 UART 串口 PTY、ADB 调试（自动注册 adb devices）与 macOS U 盘文件级直挂。",
           }
         : {
-            title: "Native UART Serial & ADB Fast-Path (Zero-VM)",
+            title: "Native UART, ADB & Storage Fast-Path (Zero-VM)",
             summary:
-              "Ready: attach remote UART serial PTYs and ADB TCP bridges natively on macOS with zero VM.",
+              "Ready: attach remote UART serial PTYs, native ADB (auto-registered in adb devices), and macOS USB storage file-level mounts with zero VM.",
           };
 
     case "macos.client.microvm_runtime":
@@ -727,8 +783,8 @@ export function localizeDaemonError(raw: string, locale: Locale = "zh-CN"): stri
     lower.includes("micro-vm is not running")
   ) {
     return zh
-      ? "当前 Mac 尚未启动 Linux 刷机微虚拟机（请在「环境体检 → 远程接收」查看启用方式，或将本机设备拖给 Windows / Linux 电脑使用）"
-      : "Linux flashing Micro-VM is stopped on this Mac (check Environment Doctor → Client Receive, or drag local devices to a Windows/Linux peer).";
+      ? "当前 Mac 尚未启动 Linux 刷机微虚拟机（请在「支持矩阵 → 本机运行环境」查看状态，或将本机设备拖给 Windows / Linux 电脑使用）"
+      : "Linux flashing Micro-VM is stopped on this Mac (check Support Matrix → Local Runtime, or drag local devices to a Windows/Linux peer).";
   }
 
   if (
@@ -761,8 +817,8 @@ export function localizeDaemonError(raw: string, locale: Locale = "zh-CN"): stri
     lower.includes("exclusive access")
   ) {
     return zh
-      ? "该设备正被共享端 macOS 系统独占占用（如 U 盘请先在「磁盘工具」中「卸载」但不推出后再共享）"
-      : "This device is exclusively held by the host macOS system (for USB drives, unmount — do not eject — it in Disk Utility before sharing).";
+      ? "该设备接口正被共享端 macOS 内核独占（U 盘请保持在访达已挂载状态以使用自动文件级快通路；键鼠等 HID 设备受 macOS 内核限制暂不支持共享）"
+      : "This USB interface is exclusively held by the host macOS kernel (keep USB drives mounted in Finder for the automatic file-level fast-path; HID keyboards/mice cannot be shared from macOS).";
   }
 
   if (lower.includes("vm:usbip") || lower.includes("connection refused")) {
@@ -777,8 +833,8 @@ export function localizeDaemonError(raw: string, locale: Locale = "zh-CN"): stri
     lower.includes("program not found")
   ) {
     return zh
-      ? "找不到所需的系统辅助工具（请打开「环境体检」检查对应端驱动或运行时状态）"
-      : "Required system helper tool not found (open Environment Doctor to check driver/runtime status).";
+      ? "找不到所需的系统辅助工具（请打开「支持矩阵 → 本机运行环境」检查对应端驱动或运行时状态）"
+      : "Required system helper tool not found (open Support Matrix → Local Runtime to check driver/runtime status).";
   }
 
   if (lower.includes("already active") || lower.includes("already attached")) {
@@ -810,17 +866,23 @@ export function localizeDaemonError(raw: string, locale: Locale = "zh-CN"): stri
   return cleaned;
 }
 
+export interface MacOsHostNotice {
+  tone: "info" | "warning";
+  text: string;
+}
+
 /**
- * Returns a calm informational notice when the user inspects a local macOS USB
- * device whose USB class (Mass Storage 0x08 or pure HID 0x03) is exclusively
- * claimed by macOS kernel drivers (`IOUSBMassStorageDriver` / `IOHIDSystem`).
+ * Returns a calm notice when inspecting a local macOS USB device:
+ * - Mass Storage (`0x08` / `mass_storage` / `uf2_mass_storage`): positive `"info"`
+ *   explaining TailCable's automatic macOS USB Storage File-Level Fast-Path.
+ * - Pure HID (`0x03`): `"warning"` noting macOS kernel exclusive ownership.
  * Never blocks Share; returns `null` on Windows/Linux or for unaffected devices.
  */
-export function getMacOsHostRestrictionHint(
+export function getMacOsHostNotice(
   hostOs: HostOs,
   device: UsbDeviceSummary | null | undefined,
   locale: Locale = "zh-CN",
-): string | null {
+): MacOsHostNotice | null {
   if (hostOs !== "macos" || !device) {
     return null;
   }
@@ -830,23 +892,38 @@ export function getMacOsHostRestrictionHint(
 
   const isMassStorage =
     device.inferred_mode === "mass_storage" ||
+    device.inferred_mode === "uf2_mass_storage" ||
     device.device_class === 0x08 ||
     interfaces.some((iface) => iface.class === 0x08);
 
   if (isMassStorage) {
-    return zh
-      ? "提示：macOS 系统内核独占 U 盘存储接口，作为共享端可能无法透传数据；手机（ADB / Fastboot）与开发板不受影响，如需共享 U 盘建议从 Windows / Linux 端共享。"
-      : "Note: macOS exclusively claims USB Mass Storage interfaces at the kernel level, so sharing USB drives from a Mac may not pass data through. Phones (ADB / Fastboot) and dev boards work normally; share USB drives from Windows or Linux instead.";
+    return {
+      tone: "info",
+      text: zh
+        ? "自动启用 macOS U 盘文件级挂载快通路：共享后对方电脑可直接读写挂载（无需从本机卸载，支持双向文件同步）；如需远端格式化、分区或烧录启动盘，请从 Windows / Linux 端共享。"
+        : "macOS USB Storage File-Level Fast-Path enabled automatically: the remote computer mounts this drive read/write without unmounting from your Mac. For raw formatting, partitioning, or boot-disk imaging, share from Windows or Linux.",
+    };
   }
 
   const isPureHid =
     interfaces.length > 0 && interfaces.every((iface) => iface.class === 0x03);
 
   if (isPureHid) {
-    return zh
-      ? "提示：macOS 系统内核独占键鼠 HID 接口，建议优先共享手机（ADB / Fastboot）或开发板（串口 / JTAG / DFU）。"
-      : "Note: macOS exclusively claims HID keyboard/mouse interfaces at the kernel level. Prefer sharing phones (ADB / Fastboot) or dev boards (Serial / JTAG / DFU).";
+    return {
+      tone: "warning",
+      text: zh
+        ? "提示：macOS 系统内核独占键鼠 HID 接口，暂不支持作为共享端裸透传；建议优先共享手机（ADB / Fastboot）或开发板（串口 / JTAG / DFU）。"
+        : "Note: macOS exclusively claims HID keyboard/mouse interfaces at the kernel level and cannot share them raw. Prefer sharing phones (ADB / Fastboot) or dev boards (Serial / JTAG / DFU).",
+    };
   }
 
   return null;
+}
+
+export function getMacOsHostRestrictionHint(
+  hostOs: HostOs,
+  device: UsbDeviceSummary | null | undefined,
+  locale: Locale = "zh-CN",
+): string | null {
+  return getMacOsHostNotice(hostOs, device, locale)?.text ?? null;
 }

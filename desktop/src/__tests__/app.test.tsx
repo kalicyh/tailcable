@@ -1,3 +1,4 @@
+import React from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
@@ -192,6 +193,7 @@ function createMockBridge(opts: MockBridgeOptions = {}) {
   });
 
   const openExternalUrl = vi.fn(async () => undefined);
+  const openStorageMount = vi.fn(async () => undefined);
   const setBridgeConfig = vi.fn(
     async () => "/Applications/TailCable.app/Contents/Resources/bin/tailcable",
   );
@@ -316,6 +318,7 @@ function createMockBridge(opts: MockBridgeOptions = {}) {
     }),
     spawnDaemon,
     openExternalUrl,
+    openStorageMount,
     subscribeDaemonEvents: vi.fn(async (handlers) => {
       capturedHandlers = handlers;
       return () => undefined;
@@ -348,6 +351,7 @@ function createMockBridge(opts: MockBridgeOptions = {}) {
     attach,
     detach,
     openExternalUrl,
+    openStorageMount,
     setBridgeConfig,
     lanRequestPair,
     lanApprovePair,
@@ -595,7 +599,7 @@ describe("TailCable Spatial Desktop UI", () => {
     });
   });
 
-  it("uses segmented tabs in floating Doctor modal with zero duplicate copy, 100% Chinese copy, and copyable fix commands", async () => {
+  it("shows clean Support Matrix pill in top bar (zero dots when ready), opens 6-row cross-platform matrix directly, and expands runtime details on click", async () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, "clipboard", {
       value: { writeText },
@@ -605,30 +609,42 @@ describe("TailCable Spatial Desktop UI", () => {
     const { bridge } = createMockBridge({ status: null });
     render(<App bridge={bridge} pollIntervalMs={0} />);
 
-    await waitFor(() => {
-      expect(screen.getByTestId("open-doctor-btn")).toBeInTheDocument();
-    });
-    fireEvent.click(screen.getByTestId("open-doctor-btn"));
+    const topBtn = await screen.findByTestId("open-doctor-btn");
+    expect(topBtn).toHaveTextContent("支持矩阵");
+    // No missing required driver on macOS -> zero alert dots on the calm top bar button
+    expect(screen.queryByTestId("matrix-driver-alert-dot")).not.toBeInTheDocument();
+
+    fireEvent.click(topBtn);
 
     const modal = await screen.findByTestId("doctor-drawer");
-    // Verify pinned header + scrollable body + viewport-clamped height so top tabs never clip
+    // Verify pinned header + scrollable body + viewport-clamped height
     expect(modal.className).toContain("max-h-[calc(100vh-72px)]");
     expect(screen.getByTestId("doctor-modal-header").className).toContain("shrink-0");
     expect(screen.getByTestId("doctor-modal-body").className).toContain("min-h-0");
     expect(screen.getByTestId("doctor-modal-body").className).toContain("overflow-y-auto");
 
-    const hostSec = screen.getByTestId("doctor-section-host");
-    // Host Share tab shows single calm hero on macOS without repeating the check card underneath
-    expect(hostSec).toHaveTextContent("共享端已就绪");
-    expect(hostSec).toHaveTextContent("原生 IOKit 已识别 1 台本机 USB 设备");
-    expect(screen.queryByTestId("doctor-item-macos.host.iokit_usb")).not.toBeInTheDocument();
+    // Matrix-first view shows all 6 rows + current OS pill + 3-card interop strip directly
+    expect(screen.getByTestId("support-matrix-table")).toBeInTheDocument();
+    expect(screen.getByTestId("matrix-row-adb")).toHaveTextContent("零虚拟机直通");
+    expect(screen.getByTestId("matrix-row-flashing")).toHaveTextContent("内置微虚拟机");
+    expect(screen.getByTestId("matrix-row-boards")).toHaveTextContent("原生 PTY");
+    expect(screen.getByTestId("matrix-row-storage-rw")).toHaveTextContent("自动文件级快通路");
+    expect(screen.getByTestId("matrix-row-storage-format")).toHaveTextContent("SIP 内核独占");
+    expect(screen.getByTestId("matrix-row-hid")).toHaveTextContent("SIP 内核独占");
+    expect(screen.getByTestId("support-matrix-interop")).toHaveTextContent("Mac ↔ Win/Linux");
+    expect(screen.getByTestId("matrix-current-os-pill")).toHaveTextContent("当前系统");
 
-    // Switch to Client Receive tab — NO redundant top blue hero banner duplicating the first row
-    fireEvent.click(screen.getByTestId("doctor-tab-client"));
-    const clientSec = await screen.findByTestId("doctor-section-client");
-    expect(clientSec).not.toHaveTextContent("串口 / ADB 原生直通已就绪");
-    expect(clientSec).toHaveTextContent("串口 / ADB 原生直通（零虚拟机）");
-    expect(clientSec).toHaveTextContent("按需扩展");
+    // On macOS without missing required drivers, local runtime accordion defaults to COLLAPSED
+    expect(screen.getByTestId("runtime-accordion")).toHaveTextContent(
+      "本机运行环境已就绪（macOS · 全内置开箱即用）",
+    );
+    expect(screen.queryByTestId("runtime-accordion-body")).not.toBeInTheDocument();
+
+    // Expanding runtime accordion reveals 100% localized Chinese checks + copyable real commands
+    fireEvent.click(screen.getByTestId("runtime-accordion-toggle"));
+    const runtimeBody = await screen.findByTestId("runtime-accordion-body");
+    expect(runtimeBody).toHaveTextContent("串口 / ADB / U 盘原生快通路（零虚拟机）");
+    expect(runtimeBody).toHaveTextContent("按需扩展");
 
     // Zero raw English backend strings AND zero broken relative ./scripts/ paths leaked in Chinese mode
     expect(modal.textContent).not.toContain("IOKit USB access ready");
@@ -650,47 +666,66 @@ describe("TailCable Spatial Desktop UI", () => {
     });
   });
 
-  it("runs allowlisted Doctor assisted fix only after explicit confirmation, streams live logs, auto-refreshes doctor, and blocks missing prerequisites", async () => {
+  it("auto-expands runtime accordion and shows single amber dot when a required driver is missing (e.g. Linux vhci_hcd), preserving 1-click assisted fix flow", async () => {
+    const linuxMissingVhciDoctor: DoctorReport[] = [
+      {
+        name: "linux.host.usbfs_perms",
+        role: "host_share",
+        optional: false,
+        status: "ok",
+        summary: "usbfs ready",
+      },
+      {
+        name: "linux.client.vhci_hcd",
+        role: "client_receive",
+        optional: false,
+        status: "fail",
+        summary: "vhci_hcd kernel module not loaded",
+        remediation: "sudo modprobe vhci-hcd",
+      },
+    ];
     const { bridge, doctorFn, previewDoctorFix, runDoctorFix, emitFixLog, emitFixExit } =
-      createMockBridge({ status: null });
+      createMockBridge({ hostOs: "linux", status: null, doctor: linuxMissingVhciDoctor });
     render(<App bridge={bridge} pollIntervalMs={0} />);
 
-    fireEvent.click(await screen.findByTestId("open-doctor-btn"));
-    fireEvent.click(await screen.findByTestId("doctor-tab-client"));
+    // Required driver missing -> top bar displays single subtle amber alert dot
+    expect(await screen.findByTestId("matrix-driver-alert-dot")).toBeInTheDocument();
 
-    // Click primary action "一键构建镜像" -> opens inline confirmation with real bundled path & target dir
-    fireEvent.click(screen.getByTestId("fix-action-macos.client.microvm_image"));
+    fireEvent.click(screen.getByTestId("open-doctor-btn"));
+
+    // Runtime accordion AUTO-EXPANDS immediately when a required driver is missing
+    const runtimeBody = await screen.findByTestId("runtime-accordion-body");
+    expect(runtimeBody).toHaveTextContent("Linux 内核虚拟 USB 驱动（vhci_hcd）");
+
+    // Click primary action "一键加载 vhci_hcd" -> opens inline confirmation without auto-running
+    fireEvent.click(screen.getByTestId("fix-action-linux.client.vhci_hcd"));
     const confirmCard = await screen.findByTestId("doctor-fix-confirm");
-    expect(previewDoctorFix).toHaveBeenCalledWith("macos_build_microvm");
-    expect(confirmCard).toHaveTextContent(
-      "/bin/bash /Applications/TailCable.app/Contents/Resources/scripts/build-macos-microvm.sh",
-    );
-    expect(confirmCard).toHaveTextContent("/Users/demo/.local/share/tailcable/vm");
-    // Must NOT execute before user explicitly clicks 确认执行
+    expect(previewDoctorFix).toHaveBeenCalledWith("linux_load_vhci");
+    expect(confirmCard).toHaveTextContent("/usr/bin/pkexec modprobe vhci-hcd");
     expect(runDoctorFix).not.toHaveBeenCalled();
 
     // User clicks 确认执行 -> runs fix & streams live logs
     const doctorCallsBefore = doctorFn.mock.calls.length;
     fireEvent.click(screen.getByTestId("doctor-fix-confirm-run"));
     await waitFor(() => {
-      expect(runDoctorFix).toHaveBeenCalledWith("macos_build_microvm");
+      expect(runDoctorFix).toHaveBeenCalledWith("linux_load_vhci");
     });
 
     act(() => {
       emitFixLog({
-        action: "macos_build_microvm",
+        action: "linux_load_vhci",
         stream: "stdout",
-        line: "[tailcable-vm] Launching docker build (linux/arm64)...",
+        line: "Loaded vhci-hcd cleanly",
       });
     });
     expect(await screen.findByTestId("doctor-fix-console")).toHaveTextContent(
-      "[tailcable-vm] Launching docker build (linux/arm64)...",
+      "Loaded vhci-hcd cleanly",
     );
 
-    // Fix completes -> refreshes Doctor automatically and displays success toast
+    // Fix completes -> refreshes runtime status automatically and displays success toast
     act(() => {
       emitFixExit({
-        action: "macos_build_microvm",
+        action: "linux_load_vhci",
         success: true,
         exitCode: 0,
         error: null,
@@ -698,29 +733,28 @@ describe("TailCable Spatial Desktop UI", () => {
     });
     await waitFor(() => {
       expect(doctorFn.mock.calls.length).toBeGreaterThan(doctorCallsBefore);
-      expect(screen.getByText("环境组件配置已完成，已自动刷新体检结果")).toBeInTheDocument();
+      expect(screen.getByText("环境组件配置已完成，已自动刷新运行环境状态")).toBeInTheDocument();
     });
 
-    // Missing prerequisite test (no Docker/Podman/OrbStack -> disables 确认执行 and explains clearly)
+    // Missing prerequisite test (no pkexec -> disables 确认执行 and explains clearly)
     previewDoctorFix.mockResolvedValueOnce({
-      action: "macos_build_microvm",
+      action: "linux_load_vhci",
       available: false,
-      unavailableReason: "container_engine_missing",
-      commandDisplay:
-        "/bin/bash /Applications/TailCable.app/Contents/Resources/scripts/build-macos-microvm.sh",
-      program: "/bin/bash",
-      args: ["/Applications/TailCable.app/Contents/Resources/scripts/build-macos-microvm.sh"],
-      targetDir: "/Users/demo/.local/share/tailcable/vm",
-      requiresNote: "docker_or_podman",
+      unavailableReason: "pkexec_missing",
+      commandDisplay: "sudo modprobe vhci-hcd",
+      program: "pkexec",
+      args: ["modprobe", "vhci-hcd"],
+      targetDir: null,
+      requiresNote: "pkexec",
     });
 
-    fireEvent.click(screen.getByTestId("fix-action-macos.client.microvm_image"));
+    fireEvent.click(screen.getByTestId("fix-action-linux.client.vhci_hcd"));
     const prereqWarn = await screen.findByTestId("doctor-fix-prereq-warning");
-    expect(prereqWarn).toHaveTextContent("Docker、Podman 或 OrbStack");
+    expect(prereqWarn).toHaveTextContent("pkexec");
     expect(screen.getByTestId("doctor-fix-confirm-run")).toBeDisabled();
   });
 
-  it("displays out-of-the-box emerald bundled Micro-VM hero when all 4 macOS Doctor checks are OK", async () => {
+  it("keeps macOS runtime accordion collapsed and calm when all 4 bundled checks are OK", async () => {
     const allOkMacosDoctor: DoctorReport[] = [
       {
         name: "macos.host.iokit_usb",
@@ -755,10 +789,18 @@ describe("TailCable Spatial Desktop UI", () => {
     render(<App bridge={bridge} pollIntervalMs={0} />);
 
     fireEvent.click(await screen.findByTestId("open-doctor-btn"));
-    fireEvent.click(await screen.findByTestId("doctor-tab-client"));
 
-    const readyHero = await screen.findByTestId("doctor-client-bundled-ready");
-    expect(readyHero).toHaveTextContent("内置刷机微虚拟机已就绪 · 开箱即用（免 Docker / 免 Homebrew）");
+    expect(screen.queryByTestId("matrix-driver-alert-dot")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("runtime-accordion")).toHaveTextContent(
+      "本机运行环境已就绪（macOS · 全内置开箱即用）",
+    );
+    expect(screen.queryByTestId("runtime-accordion-body")).not.toBeInTheDocument();
+
+    // Expanding shows all 4 checks OK with zero install buttons
+    fireEvent.click(screen.getByTestId("runtime-accordion-toggle"));
+    expect(await screen.findByTestId("runtime-accordion-body")).toHaveTextContent(
+      "内置刷机微虚拟机运行时（vfkit）",
+    );
     expect(screen.queryByTestId("fix-action-macos.client.microvm_runtime")).not.toBeInTheDocument();
     expect(screen.queryByTestId("fix-action-macos.client.microvm_image")).not.toBeInTheDocument();
   });
@@ -923,7 +965,7 @@ describe("TailCable Spatial Desktop UI", () => {
 
   it("surfaces daemon crash stderr immediately in a toast and supports 1-click LAN node start inside LanPairModal", async () => {
     const { bridge, spawnDaemon, emitDaemonExit } = createMockBridge({ status: null });
-    render(<App bridge={bridge} pollIntervalMs={0} />);
+    render(<App bridge={bridge} pollIntervalMs={0} autoStart={false} />);
 
     // Open LAN Pair modal while daemon is stopped -> click "立即启动局域网节点"
     fireEvent.click(await screen.findByTestId("open-lan-pair-btn"));
@@ -951,7 +993,7 @@ describe("TailCable Spatial Desktop UI", () => {
     expect(
       localizeDaemonError("Micro-VM (OrbStack) is stopped; start it first", "zh-CN"),
     ).toBe(
-      "当前 Mac 尚未启动 Linux 刷机微虚拟机（请在「环境体检 → 远程接收」查看启用方式，或将本机设备拖给 Windows / Linux 电脑使用）",
+      "当前 Mac 尚未启动 Linux 刷机微虚拟机（请在「支持矩阵 → 本机运行环境」查看状态，或将本机设备拖给 Windows / Linux 电脑使用）",
     );
     expect(
       localizeDaemonError("no Micro-VM runtime installed on host", "zh-CN"),
@@ -960,7 +1002,7 @@ describe("TailCable Spatial Desktop UI", () => {
     );
     expect(
       localizeDaemonError("I/O error: No such file or directory (os error 2)", "zh-CN"),
-    ).toBe("找不到所需的系统辅助工具（请打开「环境体检」检查对应端驱动或运行时状态）");
+    ).toBe("找不到所需的系统辅助工具（请打开「支持矩阵 → 本机运行环境」检查对应端驱动或运行时状态）");
     expect(localizeDaemonError("attachment already active", "zh-CN")).toBe(
       "该远端设备已处于挂载状态",
     );
@@ -975,7 +1017,9 @@ describe("TailCable Spatial Desktop UI", () => {
     ).toBe("共享端本机 `adb` 正在占用手机接口，请在共享端执行 `adb kill-server` 后重试");
     expect(
       localizeDaemonError("kIOReturnExclusiveAccess: ExclusiveAccess on mass storage", "zh-CN"),
-    ).toBe("该设备正被共享端 macOS 系统独占占用（如 U 盘请先在「磁盘工具」中「卸载」但不推出后再共享）");
+    ).toBe(
+      "该设备接口正被共享端 macOS 内核独占（U 盘请保持在访达已挂载状态以使用自动文件级快通路；键鼠等 HID 设备受 macOS 内核限制暂不支持共享）",
+    );
     expect(
       localizeDaemonError(
         "vm:usbip failed (exit=Some(1)): connect 192.168.64.1: Connection refused",
@@ -985,7 +1029,9 @@ describe("TailCable Spatial Desktop UI", () => {
     expect(localizeDaemonError("Connection refused", "en-US")).toContain(
       "Micro-VM failed to connect to the USB/IP bridge",
     );
-    expect(localizeDaemonError("ExclusiveAccess", "en-US")).toContain("Disk Utility");
+    expect(localizeDaemonError("ExclusiveAccess", "en-US")).toContain(
+      "automatic file-level fast-path",
+    );
 
     // Live UI test: failing attach twice with identical error deduplicates stacked toasts cleanly
     const { bridge, attach } = createMockBridge({
@@ -1104,7 +1150,7 @@ describe("TailCable Spatial Desktop UI", () => {
     fireEvent.click(screen.getByTestId("toggle-advanced-settings"));
     const advPanel = await screen.findByTestId("advanced-settings-panel");
     expect(advPanel.querySelectorAll('input[type="checkbox"]').length).toBe(0);
-    expect(advPanel.querySelectorAll('[role="switch"]').length).toBe(2);
+    expect(advPanel.querySelectorAll('[role="switch"]').length).toBe(3);
 
     fireEvent.click(screen.getByTestId("control-mode-headscale"));
     fireEvent.change(screen.getByLabelText("Headscale 控制地址"), {
@@ -1170,10 +1216,10 @@ describe("TailCable Spatial Desktop UI", () => {
 
     // Pure helper checks across OSes, classes & locales
     expect(getMacOsHostRestrictionHint("macos", usbDrive.device, "zh-CN")).toContain(
-      "macOS 系统内核独占 U 盘存储接口",
+      "自动启用 macOS U 盘文件级挂载快通路",
     );
     expect(getMacOsHostRestrictionHint("macos", usbDrive.device, "en-US")).toContain(
-      "USB Mass Storage",
+      "File-Level Fast-Path",
     );
     expect(getMacOsHostRestrictionHint("macos", hidKeyboard.device, "zh-CN")).toContain(
       "macOS 系统内核独占键鼠 HID 接口",
@@ -1196,23 +1242,23 @@ describe("TailCable Spatial Desktop UI", () => {
     });
     const macView = render(<App bridge={macMock.bridge} pollIntervalMs={0} />);
 
-    // Mass Storage shows amber hint AND Share button stays enabled!
+    // Mass Storage shows positive emerald info hint (NOT amber warning) AND Share button stays enabled!
     const driveNode = await screen.findByTestId("device-node-01-2");
     fireEvent.pointerDown(driveNode, { button: 0, clientX: 100, clientY: 200 });
     fireEvent.pointerUp(driveNode, { clientX: 100, clientY: 200 });
-    expect(await screen.findByTestId("popover-macos-host-hint")).toHaveTextContent(
-      "macOS 系统内核独占 U 盘存储接口",
-    );
+    const storageHint = await screen.findByTestId("popover-macos-host-hint");
+    expect(storageHint).toHaveTextContent("自动启用 macOS U 盘文件级挂载快通路");
+    expect(storageHint).toHaveAttribute("data-tone", "info");
     expect(screen.getByTestId("popover-share-btn")).not.toBeDisabled();
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // Pure HID shows amber HID hint
+    // Pure HID shows amber warning hint
     const hidNode = screen.getByTestId("device-node-01-3");
     fireEvent.pointerDown(hidNode, { button: 0, clientX: 100, clientY: 200 });
     fireEvent.pointerUp(hidNode, { clientX: 100, clientY: 200 });
-    expect(await screen.findByTestId("popover-macos-host-hint")).toHaveTextContent(
-      "macOS 系统内核独占键鼠 HID 接口",
-    );
+    const hidHint = await screen.findByTestId("popover-macos-host-hint");
+    expect(hidHint).toHaveTextContent("macOS 系统内核独占键鼠 HID 接口");
+    expect(hidHint).toHaveAttribute("data-tone", "warning");
     fireEvent.keyDown(window, { key: "Escape" });
 
     // JTAG/ESP32 shows NO restriction hint
@@ -1236,5 +1282,220 @@ describe("TailCable Spatial Desktop UI", () => {
     fireEvent.pointerUp(winDriveNode, { clientX: 100, clientY: 200 });
     await screen.findByTestId("device-popover");
     expect(screen.queryByTestId("popover-macos-host-hint")).not.toBeInTheDocument();
+  });
+
+  it("opens Cross-Platform Support Matrix from footer shortcut in both ZH and EN with all 6 rows and interop strip", async () => {
+    const { bridge } = createMockBridge({ status: null });
+    render(<App bridge={bridge} pollIntervalMs={0} />);
+
+    // Footer shortcut opens Support Matrix modal directly
+    const footerBtn = await screen.findByTestId("footer-platform-matrix-btn");
+    expect(footerBtn).toHaveTextContent("查看各系统支持矩阵");
+    fireEvent.click(footerBtn);
+
+    const table = await screen.findByTestId("support-matrix-table");
+    expect(table).toHaveTextContent("Android 调试");
+    expect(table).toHaveTextContent("手机刷机");
+    expect(table).toHaveTextContent("开发板调试");
+    expect(table).toHaveTextContent("U 盘 / 移动硬盘");
+    expect(table).toHaveTextContent("U 盘格式化 / 启动盘");
+    expect(table).toHaveTextContent("键鼠等 HID 外设");
+    expect(screen.getByTestId("support-matrix-interop")).toHaveTextContent("Win ↔ Linux");
+
+    // Switch language to English and verify full EN Support Matrix copy
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.click(screen.getByTestId("open-settings-btn"));
+    fireEvent.click(screen.getByTestId("locale-en-US"));
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    expect(screen.getByTestId("open-doctor-btn")).toHaveTextContent("Support Matrix");
+    fireEvent.click(await screen.findByTestId("footer-platform-matrix-btn"));
+    const enTable = await screen.findByTestId("support-matrix-table");
+    expect(enTable).toHaveTextContent("Android Debug");
+    expect(enTable).toHaveTextContent("File-Level Fast-Path");
+    expect(enTable).toHaveTextContent("Built-in Micro-VM");
+    expect(enTable).toHaveTextContent("SIP kernel lock");
+    expect(screen.getByTestId("runtime-accordion")).toHaveTextContent(
+      "Local runtime ready (macOS · All built-in, zero setup)",
+    );
+  });
+
+  it("renders Storage Fast-Path badges on SpatialCanvas and DevicePopover with 1-click Open in Finder and copy actions", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const remoteUsbDriveAvailable: SharedSlotInfo = {
+      slot_id: "01-4",
+      share_mode: { mode: "port_sticky", bus_id: "01", port_chain: [4] },
+      policy: { allow_peers: ["macbook-air-m4"], allow_tags: [], exclusive: true },
+      state: "available",
+      busid: "01-4",
+      host_os: "macos",
+      preferred_fast_path: "storage",
+      storage_volume_name: "BackupSSD",
+      current_device: {
+        vid: 0x0781,
+        pid: 0x5581,
+        manufacturer: "SanDisk",
+        product: "Extreme SSD",
+        speed: "super",
+        device_class: 0,
+        device_subclass: 0,
+        device_protocol: 0,
+        inferred_mode: "mass_storage",
+      },
+    };
+
+    const remoteVentoySlot: SharedSlotInfo = {
+      slot_id: "01-2",
+      share_mode: { mode: "port_sticky", bus_id: "01", port_chain: [2] },
+      policy: { allow_peers: ["macbook-air-m4"], allow_tags: [], exclusive: true },
+      state: "attached",
+      busid: "01-2",
+      host_os: "macos",
+      preferred_fast_path: "storage",
+      storage_volume_name: "Ventoy",
+      current_device: {
+        vid: 0x346d,
+        pid: 0x5678,
+        manufacturer: "Generic",
+        product: "USB Disk 20",
+        speed: "super",
+        device_class: 0,
+        device_subclass: 0,
+        device_protocol: 0,
+        inferred_mode: "mass_storage",
+      },
+    };
+
+    const pairedWithStorageAttached: StatusPayload = {
+      ...makePairedStatus(),
+      attachments: [
+        {
+          attachment_id: "win-flasher/01-2",
+          peer_addr: "win-flasher",
+          slot_id: "01-2",
+          lease_id: "lease-storage",
+          sticky: true,
+          local_bridge_addr: "127.0.0.1:18555",
+          fast_path: "storage",
+          mount_path: "/Users/demo/TailCable/Drives/Ventoy",
+          volume_name: "Ventoy",
+          webdav_url: "http://127.0.0.1:18555/",
+          state: "attached",
+        },
+      ],
+    };
+
+    const { bridge, openStorageMount } = createMockBridge({
+      hostOs: "macos",
+      status: pairedWithStorageAttached,
+      remoteSlots: [remoteVentoySlot, remoteUsbDriveAvailable],
+    });
+    render(<App bridge={bridge} pollIntervalMs={0} />);
+
+    // SpatialCanvas shows emerald Storage Fast-Path caption for attached drive + subtle caption for remote available storage slot
+    expect(await screen.findByText("U 盘直挂 · Ventoy")).toBeInTheDocument();
+    expect(await screen.findByText("文件级直挂")).toBeInTheDocument();
+
+    // Open DevicePopover for the attached Storage Fast-Path drive
+    const attachedDrive = screen.getByTestId("device-node-01-2");
+    fireEvent.pointerDown(attachedDrive, { button: 0, clientX: 120, clientY: 200 });
+    fireEvent.pointerUp(attachedDrive, { clientX: 120, clientY: 200 });
+
+    expect(await screen.findByTestId("popover-storage-fastpath-pill")).toHaveTextContent(
+      "U 盘文件级直挂 · Ventoy",
+    );
+    const panel = screen.getByTestId("popover-storage-fastpath-panel");
+    expect(panel).toHaveTextContent("/Users/demo/TailCable/Drives/Ventoy");
+    expect(panel).toHaveTextContent("http://127.0.0.1:18555/");
+    // Must NOT show ADB fast-path connect bar for Storage Fast-Path
+    expect(screen.queryByTestId("popover-copy-adb-cmd")).not.toBeInTheDocument();
+
+    // 1-click "在访达中打开" invokes openStorageMount with exact mount_path
+    const openBtn = screen.getByTestId("popover-open-storage-btn");
+    expect(openBtn).toHaveTextContent("在访达中打开");
+    fireEvent.click(openBtn);
+    await waitFor(() => {
+      expect(openStorageMount).toHaveBeenCalledWith("/Users/demo/TailCable/Drives/Ventoy");
+    });
+
+    // Copy path & copy WebDAV URL buttons
+    fireEvent.click(screen.getByTestId("popover-copy-storage-path-btn"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("/Users/demo/TailCable/Drives/Ventoy");
+    });
+    fireEvent.click(screen.getByTestId("popover-copy-storage-url-btn"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("http://127.0.0.1:18555/");
+    });
+  });
+
+  it("auto-starts node quietly once on launch when offline, skips when already running, stays stopped after manual Stop, and respects autoStart preference toggle", async () => {
+    // (a) Default boot with offline status (even under React.StrictMode) auto-invokes spawnDaemon exactly once quietly
+    const offlineMock = createMockBridge({ status: null });
+    const offlineView = render(
+      <React.StrictMode>
+        <App bridge={offlineMock.bridge} pollIntervalMs={0} />
+      </React.StrictMode>,
+    );
+
+    await waitFor(() => {
+      expect(offlineMock.spawnDaemon).toHaveBeenCalledTimes(1);
+    });
+    // Daemon event subscription MUST be registered BEFORE spawnDaemon so early events are never missed
+    const subOrder = (offlineMock.bridge.subscribeDaemonEvents as ReturnType<typeof vi.fn>).mock
+      .invocationCallOrder[0];
+    const spawnOrder = offlineMock.spawnDaemon.mock.invocationCallOrder[0];
+    expect(subOrder).toBeLessThan(spawnOrder);
+    // Quiet auto-start: NO noisy "节点启动中..." toast
+    expect(screen.queryByText(/节点启动中/)).not.toBeInTheDocument();
+    offlineView.unmount();
+
+    // (b) Boot when daemon is ALREADY running does NOT invoke spawnDaemon
+    const runningMock = createMockBridge({ status: makePairedStatus() });
+    const runningView = render(<App bridge={runningMock.bridge} pollIntervalMs={0} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("host-tree-remote")).toBeInTheDocument();
+    });
+    expect(runningMock.spawnDaemon).not.toHaveBeenCalled();
+
+    // (c) Clicking Stop Node stays stopped and NEVER triggers an auto-restart loop
+    fireEvent.click(screen.getByTestId("node-status-capsule"));
+    await waitFor(() => {
+      expect(runningMock.bridge.down).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("node-status-capsule")).toHaveTextContent("未入网");
+    });
+    expect(runningMock.spawnDaemon).not.toHaveBeenCalled();
+
+    // (d) Toggling autoStart OFF in Settings persists to localStorage and skips auto-start on next launch
+    fireEvent.click(screen.getByTestId("open-settings-btn"));
+    fireEvent.click(screen.getByTestId("toggle-advanced-settings"));
+    const autoStartSwitch = await screen.findByRole("switch", {
+      name: "启动软件时自动开启节点",
+    });
+    expect(autoStartSwitch).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(autoStartSwitch);
+    expect(autoStartSwitch).toHaveAttribute("aria-checked", "false");
+    expect(window.localStorage.getItem("tailcable.desktop.prefs.v1")).toContain(
+      '"autoStart":false',
+    );
+    runningView.unmount();
+
+    // Fresh mount with persisted autoStart=false MUST NOT call spawnDaemon
+    const disabledMock = createMockBridge({ status: null });
+    render(<App bridge={disabledMock.bridge} pollIntervalMs={0} />);
+    await waitFor(() => {
+      expect(disabledMock.bridge.status).toHaveBeenCalled();
+    });
+    // Flush microtasks to verify spawnDaemon never fires
+    await new Promise((r) => setTimeout(r, 30));
+    expect(disabledMock.spawnDaemon).not.toHaveBeenCalled();
   });
 });

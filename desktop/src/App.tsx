@@ -91,11 +91,12 @@ function TailCableShell() {
 export interface AppProps {
   bridge?: TailCableBridge;
   pollIntervalMs?: number;
+  autoStart?: boolean;
 }
 
-export function App({ bridge, pollIntervalMs }: AppProps) {
+export function App({ bridge, pollIntervalMs, autoStart }: AppProps) {
   return (
-    <TailCableProvider bridge={bridge} pollIntervalMs={pollIntervalMs}>
+    <TailCableProvider bridge={bridge} pollIntervalMs={pollIntervalMs} autoStart={autoStart}>
       <TailCableShell />
     </TailCableProvider>
   );

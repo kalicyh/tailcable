@@ -380,7 +380,7 @@ mod platform {
                     role: DoctorRole::ClientReceive,
                     optional: false,
                     status: DoctorStatus::Ok,
-                    summary: "Native zero-VM UART serial PTY (/tmp/tailcable-tty-*) & ADB TCP forwarding ready".to_string(),
+                    summary: "Native zero-VM UART serial PTY (/tmp/tailcable-tty-*), ADB TCP forwarding & USB storage file-level fast-path ready".to_string(),
                     remediation: None,
                 }
             } else {

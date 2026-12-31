@@ -12,6 +12,7 @@ pub mod control;
 pub mod ipc;
 pub mod lease;
 pub mod runtime;
+pub mod webdav;
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock as StdRwLock};
@@ -46,17 +47,19 @@ pub use lease::{
 pub use runtime::{
     create_and_start_transport_for_config, create_and_start_tsnet_transport,
     create_transport_for_config, create_tsnet_transport, devid_from_busid, enumerated_to_present,
-    find_adb_binary, AdbTransportFactory, BuiltTransport, ClientAttachHook,
+    find_adb_binary, AdbTransportFactory, BuiltTransport, ClientAttachHook, EnumeratedDeviceMap,
     HostDeviceBackendFactory, HostHotplugBridge, HostHotplugHandle, NusbAdbTransportFactory,
     NusbDeviceBackendFactory, StickyAttachConfig, StickyAttachEvent, StickyAttachHandle,
-    StickyAttachOptions, StickyAttachSupervisor, UsbIpDataHandler, ADB_FASTPATH_PORT_END,
-    ADB_FASTPATH_PORT_START,
+    StickyAttachOptions, StickyAttachSupervisor, StorageVolumeResolver, SysStorageVolumeResolver,
+    UsbIpDataHandler, ADB_FASTPATH_PORT_END, ADB_FASTPATH_PORT_START, STORAGE_FASTPATH_PORT_END,
+    STORAGE_FASTPATH_PORT_START,
 };
 pub use tailcable_net::{
     HybridTransport, LanConfig, LanDiscoveredPeer, LanPairingCode, OutgoingLanPairInfo,
     PairedLanPeer, PendingLanPairRequest, TransportMode, DEFAULT_LAN_DISCOVERY_PORT,
     DEFAULT_LAN_PAIR_PORT,
 };
+pub use webdav::{serve_webdav_stream, WebDavExportRoot, WebDavLockTable, WebDavVolume};
 
 /// Result alias for `tailcable-daemon` operations.
 pub type Result<T> = std::result::Result<T, DaemonError>;
@@ -113,11 +116,15 @@ struct RuntimeWiring {
     registry: Option<Arc<DeviceRegistry>>,
     hotplug: Option<Arc<HostHotplugBridge>>,
     adb_factory: Option<Arc<dyn AdbTransportFactory>>,
+    storage_resolver: Option<Arc<dyn StorageVolumeResolver>>,
+    prefer_host_storage_fastpath: Option<bool>,
     vhci: Option<Arc<dyn ClientVhciAdapter>>,
     attach_hook: Option<Arc<dyn ClientAttachHook>>,
     lan: Option<Arc<LanTransport>>,
     prefer_adb_fastpath: bool,
     auto_adb_connect: bool,
+    prefer_storage_fastpath: bool,
+    auto_mount_storage: bool,
 }
 
 /// High-level TailCable daemon coordinating [`MeshTransport`], [`PortStickyLeaseManager`],
@@ -222,6 +229,7 @@ impl TailCableDaemon {
         guard.vhci = vhci;
         guard.prefer_adb_fastpath = prefer_adb_fastpath;
         guard.auto_adb_connect = true;
+        guard.auto_mount_storage = true;
     }
 
     /// Explicitly configures whether ADB devices should route via the zero-VM native ADB
@@ -232,6 +240,51 @@ impl TailCableDaemon {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.prefer_adb_fastpath = prefer;
+    }
+
+    /// Explicitly configures whether client attachments should force Storage Fast-Path for
+    /// Mass Storage devices even when Host A did not advertise it (default `false` so Windows/Linux
+    /// hosts keep raw USB/IP block passthrough while macOS hosts advertise Storage Fast-Path).
+    pub fn set_prefer_storage_fastpath(&self, prefer: bool) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.prefer_storage_fastpath = prefer;
+    }
+
+    /// Explicitly enables or disables client OS WebDAV auto-mounting on Storage Fast-Path attach.
+    pub fn set_auto_mount_storage(&self, auto_mount: bool) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.auto_mount_storage = auto_mount;
+    }
+
+    /// Wires a custom host-side [`StorageVolumeResolver`] and optional host-side storage fast-path
+    /// override (ideal for cross-platform E2E tests). Call before [`Self::set_host_runtime`] or
+    /// pass via [`Self::set_host_runtime_with_storage`].
+    pub fn set_storage_volume_resolver(
+        &self,
+        resolver: Option<Arc<dyn StorageVolumeResolver>>,
+        prefer_host_storage_fastpath: Option<bool>,
+    ) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.storage_resolver = resolver;
+        guard.prefer_host_storage_fastpath = prefer_host_storage_fastpath;
+    }
+
+    /// Returns the configured custom [`StorageVolumeResolver`], if any.
+    pub fn storage_volume_resolver(&self) -> Option<Arc<dyn StorageVolumeResolver>> {
+        self.wiring
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .storage_resolver
+            .clone()
     }
 
     /// Wires a custom host-side [`AdbTransportFactory`] for serving [`FastPathKind::Adb`]
@@ -260,11 +313,29 @@ impl TailCableDaemon {
         registry: Arc<DeviceRegistry>,
         backend_factory: Arc<dyn HostDeviceBackendFactory>,
     ) -> Arc<HostHotplugBridge> {
-        let hotplug = HostHotplugBridge::new(
+        let (storage_resolver, prefer_host_storage_fastpath) = {
+            let guard = self
+                .wiring
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard
+                    .storage_resolver
+                    .clone()
+                    .unwrap_or_else(|| SysStorageVolumeResolver::new() as _),
+                guard
+                    .prefer_host_storage_fastpath
+                    .unwrap_or(cfg!(target_os = "macos")),
+            )
+        };
+        let hotplug = HostHotplugBridge::with_storage_fastpath(
             topology,
             Arc::clone(&self.leases),
             Arc::clone(&registry),
             backend_factory,
+            Arc::new(std::sync::Mutex::new(HashMap::new())),
+            storage_resolver,
+            prefer_host_storage_fastpath,
         );
         let mut guard = self
             .wiring
@@ -389,10 +460,22 @@ impl TailCableDaemon {
         let registry = self
             .device_registry()
             .unwrap_or_else(|| Arc::new(DeviceRegistry::new()));
-        let data_handler = match self.adb_transport_factory() {
-            Some(factory) => UsbIpDataHandler::with_adb_factory(registry, factory),
-            None => UsbIpDataHandler::new(registry),
-        };
+        let adb_factory = self
+            .adb_transport_factory()
+            .unwrap_or_else(|| NusbAdbTransportFactory::new() as _);
+        let storage_resolver = self
+            .storage_volume_resolver()
+            .unwrap_or_else(|| SysStorageVolumeResolver::new() as _);
+        let enumerated_devices = self
+            .hotplug_bridge()
+            .map(|b| b.enumerated_devices())
+            .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(HashMap::new())));
+        let data_handler = UsbIpDataHandler::with_factories(
+            registry,
+            adb_factory,
+            enumerated_devices,
+            storage_resolver,
+        );
 
         let hotplug_handle = if let Some(bridge) = self.hotplug_bridge() {
             let _ = bridge.sync_all_shared_slots().await;
@@ -574,6 +657,8 @@ impl IpcHandler for TailCableDaemon {
                         StickyAttachOptions {
                             prefer_adb_fastpath: guard.prefer_adb_fastpath,
                             auto_adb_connect: guard.auto_adb_connect,
+                            prefer_storage_fastpath: guard.prefer_storage_fastpath,
+                            auto_mount_storage: guard.auto_mount_storage,
                         },
                     )
                 };

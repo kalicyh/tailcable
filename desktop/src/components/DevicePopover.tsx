@@ -1,5 +1,16 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, ArrowLeft, ArrowRight, Check, Copy, Unlink, X, Zap } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Copy,
+  FolderOpen,
+  HardDrive,
+  Unlink,
+  X,
+  Zap,
+} from "lucide-react";
 import {
   formatCompanions,
   formatDeviceName,
@@ -9,7 +20,7 @@ import {
   getModeBadge,
   inferDeviceKind,
 } from "../lib/format";
-import { getMacOsHostRestrictionHint } from "../lib/i18n";
+import { getMacOsHostNotice } from "../lib/i18n";
 import { useTailCable } from "../lib/store";
 import type {
   LocalAttachmentInfo,
@@ -59,10 +70,12 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
     unshareSlot,
     attachSlot,
     detachAttachment,
+    openStorageMount,
     copyText,
   } = useTailCable();
 
   const [copiedAdb, setCopiedAdb] = useState(false);
+  const [copiedStorageField, setCopiedStorageField] = useState<"path" | "url" | null>(null);
 
   const onlinePeers = peers.filter((p) => p.online);
   const [chosenPeerName, setChosenPeerName] = useState<string>(
@@ -113,25 +126,35 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
   const speedMeta = usbDevice ? formatSpeed(usbDevice.speed) : null;
   const kind = inferDeviceKind(usbDevice);
 
+  const isStorageFastpath =
+    item.origin === "remote_attached" && item.attachment.fast_path === "storage";
+  const storageMountPath = isStorageFastpath ? (item.attachment.mount_path ?? null) : null;
+  const storageWebdavUrl = isStorageFastpath ? (item.attachment.webdav_url ?? null) : null;
+  const storageVolumeName = isStorageFastpath ? (item.attachment.volume_name ?? null) : null;
+  const storageOpenTarget = storageMountPath ?? storageWebdavUrl;
+
   const accent: "idle" | "emerald" | "sky" | "amber" =
     item.origin === "local_shared"
       ? "emerald"
       : item.origin === "remote_attached"
         ? item.attachment.state === "reenumerating"
           ? "amber"
-          : "sky"
+          : isStorageFastpath
+            ? "emerald"
+            : "sky"
         : "idle";
 
   const adbBridgeAddr =
     item.origin === "remote_attached" &&
+    !isStorageFastpath &&
     item.attachment.local_bridge_addr &&
-    (usbDevice?.inferred_mode === "adb" || !usbDevice)
+    (item.attachment.fast_path === "adb" || usbDevice?.inferred_mode === "adb" || !usbDevice)
       ? item.attachment.local_bridge_addr
       : null;
 
-  const macOsHostHint =
+  const macOsHostNotice =
     item.origin === "local_idle" || item.origin === "local_shared"
-      ? getMacOsHostRestrictionHint(hostOs, usbDevice, locale)
+      ? getMacOsHostNotice(hostOs, usbDevice, locale)
       : null;
 
   const handleCopyAdbConnect = async () => {
@@ -139,6 +162,14 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
     await copyText(`adb connect ${adbBridgeAddr}`);
     setCopiedAdb(true);
     window.setTimeout(() => setCopiedAdb(false), 1800);
+  };
+
+  const handleCopyStorageField = async (kindField: "path" | "url", value: string) => {
+    await copyText(value);
+    setCopiedStorageField(kindField);
+    window.setTimeout(() => {
+      setCopiedStorageField((cur) => (cur === kindField ? null : cur));
+    }, 1800);
   };
 
   const handleShare = async () => {
@@ -197,16 +228,26 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
                 )}
                 {item.origin === "remote_attached" && (
                   <span
-                    data-testid={adbBridgeAddr ? "popover-adb-fastpath-pill" : undefined}
+                    data-testid={
+                      isStorageFastpath
+                        ? "popover-storage-fastpath-pill"
+                        : adbBridgeAddr
+                          ? "popover-adb-fastpath-pill"
+                          : undefined
+                    }
                     className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ring-1 ${
-                      adbBridgeAddr
+                      isStorageFastpath || adbBridgeAddr
                         ? "bg-emerald-500/18 text-emerald-300 ring-emerald-400/35"
                         : "bg-sky-500/18 text-sky-300 ring-sky-400/30"
                     }`}
                   >
-                    {adbBridgeAddr
-                      ? t("popover.adbFastpathPill", { addr: adbBridgeAddr })
-                      : t("canvas.badgeAttachedLocal")}
+                    {isStorageFastpath
+                      ? storageVolumeName
+                        ? t("popover.storageFastpathPill", { volume: storageVolumeName })
+                        : t("popover.storageWebdavFallbackPill")
+                      : adbBridgeAddr
+                        ? t("popover.adbFastpathPill", { addr: adbBridgeAddr })
+                        : t("canvas.badgeAttachedLocal")}
                   </span>
                 )}
               </div>
@@ -302,14 +343,110 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
           </div>
         )}
 
-        {/* Calm macOS Host A kernel-exclusivity notice for Mass Storage / pure HID (never blocks Share) */}
-        {macOsHostHint && (
+        {/* Storage File-Level Fast-Path panel with 1-click Open in Finder/Explorer & copy buttons */}
+        {isStorageFastpath && (storageMountPath || storageWebdavUrl) && (
+          <div
+            data-testid="popover-storage-fastpath-panel"
+            className="mt-3 space-y-2.5 rounded-xl bg-emerald-500/11 p-3 ring-1 ring-emerald-400/30"
+          >
+            {storageMountPath && (
+              <div>
+                <div className="flex items-center gap-1.5 text-[10.5px] text-emerald-300/90">
+                  <HardDrive className="h-3 w-3 shrink-0" />
+                  <span>{t("popover.storageMountPath")}</span>
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[11.5px] text-emerald-100 select-text">
+                  {storageMountPath}
+                </div>
+              </div>
+            )}
+            {storageWebdavUrl && (
+              <div>
+                <div className="text-[10.5px] text-[var(--ink-muted)]">
+                  {t("popover.storageWebdavUrl")}
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--ink-secondary)] select-text">
+                  {storageWebdavUrl}
+                </div>
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+              {storageOpenTarget && (
+                <button
+                  type="button"
+                  data-testid="popover-open-storage-btn"
+                  onClick={() => void openStorageMount(storageOpenTarget)}
+                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-emerald-500/90 px-3 py-1.5 text-[11.5px] font-semibold text-slate-950 transition-colors hover:bg-emerald-400"
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span>
+                    {hostOs === "macos"
+                      ? t("popover.storageOpenFinder")
+                      : t("popover.storageOpenExplorer")}
+                  </span>
+                </button>
+              )}
+              {storageMountPath && (
+                <button
+                  type="button"
+                  data-testid="popover-copy-storage-path-btn"
+                  onClick={() => void handleCopyStorageField("path", storageMountPath)}
+                  className="flex cursor-pointer items-center gap-1 rounded-full bg-white/10 px-2.5 py-1.5 text-[11px] font-medium text-emerald-100 ring-1 ring-emerald-400/25 transition-colors hover:bg-white/18"
+                >
+                  {copiedStorageField === "path" ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-300" />
+                      <span>{t("doctor.copied")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>{t("popover.storageCopyPath")}</span>
+                    </>
+                  )}
+                </button>
+              )}
+              {storageWebdavUrl && (
+                <button
+                  type="button"
+                  data-testid="popover-copy-storage-url-btn"
+                  onClick={() => void handleCopyStorageField("url", storageWebdavUrl)}
+                  className="flex cursor-pointer items-center gap-1 rounded-full bg-white/[0.08] px-2.5 py-1.5 text-[11px] font-medium text-[var(--ink-secondary)] ring-1 ring-white/12 transition-colors hover:bg-white/15 hover:text-[var(--ink-primary)]"
+                >
+                  {copiedStorageField === "url" ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-300" />
+                      <span>{t("doctor.copied")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>{t("popover.storageCopyUrl")}</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Calm macOS Host A notice: sky/emerald info for Mass Storage Fast-Path, amber warning for pure HID (never blocks Share) */}
+        {macOsHostNotice && (
           <div
             data-testid="popover-macos-host-hint"
-            className="mt-3 flex items-start gap-2 rounded-xl bg-amber-500/12 p-2.5 text-[11.5px] leading-relaxed text-amber-200 ring-1 ring-amber-400/28"
+            data-tone={macOsHostNotice.tone}
+            className={`mt-3 flex items-start gap-2 rounded-xl p-2.5 text-[11.5px] leading-relaxed ring-1 ${
+              macOsHostNotice.tone === "info"
+                ? "bg-emerald-500/11 text-emerald-200 ring-emerald-400/28"
+                : "bg-amber-500/12 text-amber-200 ring-amber-400/28"
+            }`}
           >
-            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
-            <span>{macOsHostHint}</span>
+            {macOsHostNotice.tone === "info" ? (
+              <Zap className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />
+            ) : (
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+            )}
+            <span>{macOsHostNotice.text}</span>
           </div>
         )}
 

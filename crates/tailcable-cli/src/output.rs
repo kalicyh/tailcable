@@ -10,7 +10,7 @@ use tailcable_daemon::{
     OutgoingLanPairInfo, PairedLanPeer, PendingLanPairRequest,
 };
 use tailcable_net::{LinkPath, MeshPeer, MeshStatus};
-use tailcable_proto::{InferredDeviceMode, ShareMode, SharedSlotInfo, SlotState};
+use tailcable_proto::{FastPathKind, InferredDeviceMode, ShareMode, SharedSlotInfo, SlotState};
 use tailcable_sys::{DoctorReport, DoctorRole, DoctorStatus};
 
 /// Prints `value` as pretty JSON.
@@ -138,8 +138,17 @@ pub fn print_status_human(
     }
 }
 
-/// Prints a single [`SharedSlotInfo`] summary line.
-pub fn print_shared_slot_line(slot: &SharedSlotInfo) {
+/// Formats a [`FastPathKind`] short label.
+pub fn format_fast_path_kind(kind: FastPathKind) -> &'static str {
+    match kind {
+        FastPathKind::Serial => "serial",
+        FastPathKind::Adb => "adb",
+        FastPathKind::Storage => "storage",
+    }
+}
+
+/// Formats a single [`SharedSlotInfo`] summary line.
+pub fn format_shared_slot_line(slot: &SharedSlotInfo) -> String {
     let target_desc = match &slot.share_mode {
         ShareMode::PortSticky(phys) => {
             if phys.companion_ports.is_empty() {
@@ -170,40 +179,93 @@ pub fn print_shared_slot_line(slot: &SharedSlotInfo) {
         None => "(no device present)".to_string(),
     };
 
+    let fast_path_desc = match slot.preferred_fast_path {
+        Some(FastPathKind::Storage) => match slot.storage_volume_name.as_deref() {
+            Some(vol) if !vol.is_empty() => format!(" [Storage Fast-Path: {vol}]"),
+            _ => " [Storage Fast-Path]".to_string(),
+        },
+        Some(FastPathKind::Adb) => " [ADB Fast-Path]".to_string(),
+        Some(FastPathKind::Serial) => " [Serial Fast-Path]".to_string(),
+        None => String::new(),
+    };
+
     let lease_desc = match &slot.active_lease_holder {
         Some(holder) => format!(" leased-by={holder}"),
         None => String::new(),
     };
 
-    println!(
-        "  - {} [{}] ({}) -> {}{}",
+    format!(
+        "  - {} [{}] ({}) -> {}{}{}",
         slot.slot_id,
         format_slot_state(slot.state),
         target_desc,
         dev_desc,
+        fast_path_desc,
         lease_desc
-    );
+    )
 }
 
-/// Prints an active [`LocalAttachmentInfo`] with prominent pre-flash warning if present.
-pub fn print_attachment_line(att: &LocalAttachmentInfo) {
+/// Prints a single [`SharedSlotInfo`] summary line.
+pub fn print_shared_slot_line(slot: &SharedSlotInfo) {
+    println!("{}", format_shared_slot_line(slot));
+}
+
+/// Formats an active [`LocalAttachmentInfo`] including Storage / ADB Fast-Path
+/// mount & endpoint details and any prominent pre-flash warning.
+pub fn format_attachment_lines(att: &LocalAttachmentInfo) -> String {
+    let mut out = String::new();
     let bridge = att
         .local_bridge_addr
         .map(|a| a.to_string())
         .unwrap_or_else(|| "<pending>".to_string());
     let busid = att.busid.as_deref().unwrap_or("<waiting>");
-    println!(
-        "  - {} [{}] sticky={} busid={} bridge={} lease={}",
+    let fp_suffix = match att.fast_path {
+        Some(kind) => format!(" fast_path={}", format_fast_path_kind(kind)),
+        None => String::new(),
+    };
+    let _ = writeln!(
+        out,
+        "  - {} [{}] sticky={} busid={} bridge={}{} lease={}",
         att.attachment_id,
         format_slot_state(att.state),
         att.sticky,
         busid,
         bridge,
+        fp_suffix,
         att.lease_id
     );
-    if let Some(warning) = &att.link_warning {
-        println!("    [WARNING] {warning}");
+    match att.fast_path {
+        Some(FastPathKind::Storage) => {
+            if let Some(mount_path) = &att.mount_path {
+                match att.volume_name.as_deref() {
+                    Some(vol) if !vol.is_empty() => {
+                        let _ = writeln!(out, "    Mounted   : {mount_path} ({vol})");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "    Mounted   : {mount_path}");
+                    }
+                }
+            }
+            if let Some(webdav_url) = &att.webdav_url {
+                let _ = writeln!(out, "    WebDAV    : {webdav_url}");
+            }
+        }
+        Some(FastPathKind::Adb) => {
+            if let Some(addr) = att.local_bridge_addr {
+                let _ = writeln!(out, "    ADB Direct: adb connect {addr}");
+            }
+        }
+        Some(FastPathKind::Serial) | None => {}
     }
+    if let Some(warning) = &att.link_warning {
+        let _ = writeln!(out, "    [WARNING] {warning}");
+    }
+    out
+}
+
+/// Prints an active [`LocalAttachmentInfo`] with prominent pre-flash warning if present.
+pub fn print_attachment_line(att: &LocalAttachmentInfo) {
+    print!("{}", format_attachment_lines(att));
 }
 
 /// Prints `peers` in tabular human-readable form.

@@ -13,6 +13,8 @@ export function SettingsDrawer() {
     setTheme,
     activeDrawer,
     setActiveDrawer,
+    autoStart,
+    setAutoStart,
     config,
     updateConfig,
     configDirtyWhileRunning,
@@ -398,6 +400,23 @@ export function SettingsDrawer() {
                         className="glass-input w-full rounded-xl px-3 py-1.5 font-mono text-[12px]"
                       />
                     </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <div className="text-[12px] font-medium text-[var(--ink-primary)]">
+                        {t("settings.autoStart")}
+                      </div>
+                      <div className="text-[11px] text-[var(--ink-muted)]">
+                        {t("settings.autoStartHint")}
+                      </div>
+                    </div>
+                    <SwitchPill
+                      id="setting-auto-start"
+                      checked={autoStart}
+                      onChange={setAutoStart}
+                      ariaLabel={t("settings.autoStart")}
+                    />
                   </div>
 
                   <div className="flex items-center justify-between gap-3">

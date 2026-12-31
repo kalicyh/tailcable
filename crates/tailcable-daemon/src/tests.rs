@@ -669,6 +669,7 @@ async fn control_plane_whois_acl_exclusivity_and_usb3_to_usb2_reenumeration() {
             device,
             session_token,
             data_port,
+            ..
         } => {
             assert_eq!(lease_id, acquired.lease.lease_id);
             assert_eq!(slot_id, "2-3");
@@ -2501,6 +2502,7 @@ async fn adb_smartsocket_protocol_auto_register_disconnect_and_late_start_watche
         kind: FastPathKind::Adb,
         session_token: "tok-ss-1".into(),
         data_port: 35400,
+        volume_name: None,
     };
 
     // 2. AdbFastPathBridgeHandle with running mock 5037: auto-connects on start and auto-disconnects on shutdown!
@@ -2795,4 +2797,370 @@ async fn bridge_bind_scope_vmnet_peer_filtering_and_reject_loop() {
     assert_eq!(stats.local_to_remote_bytes, 14);
     assert_eq!(stats.remote_to_local_bytes, 8);
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn storage_fastpath_e2e_macos_host_webdav_crud_range_and_detach() {
+    use tailcable_sys::{
+        AttachedPortHandle, AttachedPortInfo, ClientVhciAdapter, EnumeratedUsbDevice, HotplugEvent,
+        StorageExportRoot, TopologyProvider, VhciBackendKind,
+    };
+    use tailcable_usbip::{DeviceRegistry, UsbDeviceBackend};
+
+    use crate::runtime::{HostDeviceBackendFactory, StorageVolumeResolver, UsbIpDataHandler};
+
+    let sample_mass_storage = || UsbDeviceSummary {
+        vid: 0x0781,
+        pid: 0x5581,
+        manufacturer: Some("SanDisk".into()),
+        product: Some("Ultra USB 3.0".into()),
+        serial: Some("SD-USB-001".into()),
+        speed: UsbSpeed::Super,
+        device_class: 0,
+        device_subclass: 0,
+        device_protocol: 0,
+        interfaces: vec![UsbInterfaceSummary {
+            interface_number: 0,
+            class: 0x08,
+            subclass: 0x06,
+            protocol: 0x50,
+            interface_name: Some("Mass Storage".into()),
+        }],
+        inferred_mode: InferredDeviceMode::MassStorage,
+    };
+
+    struct MockStorageTopology {
+        devices: std::sync::Mutex<Vec<EnumeratedUsbDevice>>,
+        hotplug_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<HotplugEvent>>>,
+    }
+    impl TopologyProvider for MockStorageTopology {
+        fn list_devices(&self) -> tailcable_sys::Result<Vec<EnumeratedUsbDevice>> {
+            Ok(self.devices.lock().expect("lock").clone())
+        }
+        fn resolve_physical_slot(&self, dev: &EnumeratedUsbDevice) -> PhysicalSlotId {
+            PhysicalSlotId::new(dev.bus_id.clone(), dev.port_chain.clone())
+        }
+        fn watch_hotplug(
+            &self,
+        ) -> tailcable_sys::Result<tokio::sync::mpsc::Receiver<HotplugEvent>> {
+            self.hotplug_rx
+                .lock()
+                .expect("lock")
+                .take()
+                .ok_or_else(|| tailcable_sys::SysError::Usb("already taken".into()))
+        }
+    }
+
+    // Simulates macOS SIP/IOUSBMassStorageDriver blocking raw nusb::open on a mounted U盘:
+    // sharing MUST STILL SUCCEED via File-Level Storage Fast-Path!
+    struct FailingRawUsbFactory;
+    #[async_trait]
+    impl HostDeviceBackendFactory for FailingRawUsbFactory {
+        async fn open_device(
+            &self,
+            _dev: &EnumeratedUsbDevice,
+        ) -> Result<Arc<dyn UsbDeviceBackend>> {
+            Err(DaemonError::UsbIp(
+                "kIOReturnExclusiveAccess: mass storage claimed by macOS kernel".into(),
+            ))
+        }
+    }
+
+    struct MockVolumeResolver {
+        volume_dir: std::path::PathBuf,
+    }
+    #[async_trait]
+    impl StorageVolumeResolver for MockVolumeResolver {
+        async fn resolve_volumes(&self, _dev: &EnumeratedUsbDevice) -> Result<StorageExportRoot> {
+            Ok(StorageExportRoot::SingleVolume {
+                name: "TailUSB".into(),
+                path: self.volume_dir.clone(),
+            })
+        }
+    }
+
+    struct NeverCalledVhci {
+        attach_calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl ClientVhciAdapter for NeverCalledVhci {
+        async fn attach(
+            &self,
+            local_addr: SocketAddr,
+            busid: &str,
+            devid: u32,
+            speed: UsbSpeed,
+        ) -> tailcable_sys::Result<AttachedPortHandle> {
+            self.attach_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(AttachedPortHandle {
+                rhport: 0,
+                busid: busid.to_string(),
+                devid,
+                speed,
+                backend: VhciBackendKind::LinuxVhciHcd,
+                local_addr,
+            })
+        }
+        async fn detach(&self, _handle: &AttachedPortHandle) -> tailcable_sys::Result<()> {
+            Ok(())
+        }
+        async fn list_attached(&self) -> tailcable_sys::Result<Vec<AttachedPortInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn http_call(addr: SocketAddr, req: &[u8]) -> (u16, String, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).await.expect("connect webdav");
+        s.write_all(req).await.expect("write");
+        s.flush().await.expect("flush");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp))
+                .await
+                .expect("http read timeout")
+                .expect("http read");
+            assert!(n > 0, "EOF before HTTP response headers");
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let clen: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = buf[head_end..].to_vec();
+        while body.len() < clen {
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp))
+                .await
+                .expect("http body timeout")
+                .expect("http body");
+            assert!(n > 0, "EOF mid HTTP body");
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(clen);
+        (status, head, body)
+    }
+
+    let dir = temp_test_dir("storage-fastpath-e2e");
+    let vol_dir = dir.join("mounted_tailusb");
+    std::fs::create_dir_all(&vol_dir).expect("mkdir vol");
+    std::fs::write(vol_dir.join("seed.txt"), b"0123456789tailcable-drive").expect("write seed");
+
+    let hub = MockMeshHub::new();
+    let host_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("sf-host"));
+    let client_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("sf-client"));
+
+    let host_cfg = TailCableConfig {
+        hostname: "mac-host-storage".into(),
+        state_dir: dir.join("host"),
+        ..TailCableConfig::default()
+    };
+    let client_cfg = TailCableConfig {
+        hostname: "client-box".into(),
+        state_dir: dir.join("client"),
+        ..TailCableConfig::default()
+    };
+    host_t
+        .start(host_cfg.to_mesh_config())
+        .await
+        .expect("start host");
+    client_t
+        .start(client_cfg.to_mesh_config())
+        .await
+        .expect("start client");
+
+    let host_daemon = TailCableDaemon::new(host_cfg, host_t).expect("host daemon");
+    let client_daemon = TailCableDaemon::new(client_cfg, client_t).expect("client daemon");
+
+    let usb_dev = EnumeratedUsbDevice {
+        device_id: "dev-usb-disk".into(),
+        bus_id: "01".into(),
+        port_chain: vec![2],
+        busnum: Some(1),
+        device_address: 4,
+        busid: "01-2".into(),
+        devid: crate::runtime::devid_from_busid("01-2"),
+        sysfs_path: None,
+        location_id: Some(0x0120_0000),
+        windows_instance_id: None,
+        windows_location_paths: Vec::new(),
+        windows_driver: None,
+        summary: sample_mass_storage(),
+    };
+    let (_hp_tx, hp_rx) = tokio::sync::mpsc::channel(8);
+    let topology = Arc::new(MockStorageTopology {
+        devices: std::sync::Mutex::new(vec![usb_dev]),
+        hotplug_rx: std::sync::Mutex::new(Some(hp_rx)),
+    });
+    let registry = Arc::new(DeviceRegistry::new());
+    let resolver = Arc::new(MockVolumeResolver {
+        volume_dir: vol_dir.clone(),
+    });
+
+    // Enable macOS-style host storage fast-path (works deterministically on macOS, Linux & Windows tests).
+    host_daemon.set_storage_volume_resolver(Some(resolver), Some(true));
+    host_daemon.set_host_runtime(
+        topology,
+        Arc::clone(&registry),
+        Arc::new(FailingRawUsbFactory),
+    );
+
+    let vhci = Arc::new(NeverCalledVhci {
+        attach_calls: AtomicUsize::new(0),
+    });
+    client_daemon.set_vhci_adapter(Some(Arc::clone(&vhci) as _));
+    client_daemon.set_auto_mount_storage(false);
+
+    let host_services = host_daemon
+        .start_live_services(IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))
+        .await
+        .expect("start host live services");
+    let client_services = client_daemon
+        .start_services(
+            UsbIpDataHandler::new(Arc::new(DeviceRegistry::new())),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start client services");
+
+    let host_ep = host_services.ipc.endpoint().clone();
+    let client_ep = client_services.ipc.endpoint().clone();
+
+    // 1. Host shares Mass Storage slot even though FailingRawUsbFactory fails raw USB open!
+    let shared_slot = match IpcClient::call(
+        &host_ep,
+        IpcRequest::Share {
+            slot_id: "01-2".into(),
+            share_mode: ShareMode::PortSticky(PhysicalSlotId::new("01", vec![2])),
+            policy: AccessPolicy::for_peers(["client-box"]),
+        },
+    )
+    .await
+    .expect("share storage slot")
+    {
+        IpcResponse::Shared { slot } => *slot,
+        other => panic!("expected Shared, got {other:?}"),
+    };
+    assert_eq!(shared_slot.preferred_fast_path, Some(FastPathKind::Storage));
+    assert_eq!(shared_slot.storage_volume_name.as_deref(), Some("TailUSB"));
+
+    // 2. Client attaches: auto-routes to FastPathKind::Storage WITHOUT invoking VHCI/Micro-VM!
+    let attachment = match IpcClient::call(
+        &client_ep,
+        IpcRequest::Attach {
+            peer_addr: "mac-host-storage".into(),
+            slot_id: "01-2".into(),
+            sticky: true,
+            control_port: None,
+        },
+    )
+    .await
+    .expect("attach storage")
+    {
+        IpcResponse::Attached { attachment } => *attachment,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    assert_eq!(attachment.fast_path, Some(FastPathKind::Storage));
+    assert_eq!(attachment.volume_name.as_deref(), Some("TailUSB"));
+    let bridge_addr = attachment
+        .local_bridge_addr
+        .expect("storage fast-path bridge addr");
+    assert_eq!(
+        attachment.webdav_url.as_deref(),
+        Some(format!("http://{bridge_addr}/").as_str())
+    );
+    assert_eq!(
+        vhci.attach_calls.load(Ordering::SeqCst),
+        0,
+        "Storage Fast-Path must never invoke VHCI/Micro-VM"
+    );
+
+    // 3. Full WebDAV round-trip over encrypted mesh Data Plane (:32400) across parallel connections!
+    let (st_opt, head_opt, _) = http_call(
+        bridge_addr,
+        b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_opt, 200);
+    assert!(head_opt.contains("DAV: 1, 2"));
+
+    let (st_pf, _, body_pf) = http_call(
+        bridge_addr,
+        b"PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_pf, 207);
+    assert!(String::from_utf8_lossy(&body_pf).contains("seed.txt"));
+
+    // Concurrent PUT + Range GET over separate TCP connections (proves fresh token minting & parallel WebDAV!).
+    let put_fut = http_call(
+        bridge_addr,
+        b"PUT /uploaded.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-drive",
+    );
+    let range_fut = http_call(
+        bridge_addr,
+        b"GET /seed.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=10-18\r\nConnection: close\r\n\r\n",
+    );
+    let ((st_put, _, _), (st_range, head_range, body_range)) = tokio::join!(put_fut, range_fut);
+    assert_eq!(st_put, 201);
+    assert_eq!(st_range, 206);
+    assert!(head_range.contains("Content-Range: bytes 10-18/25"));
+    assert_eq!(&body_range, b"tailcable");
+    assert_eq!(
+        std::fs::read(vol_dir.join("uploaded.bin")).expect("read uploaded"),
+        b"hello-drive"
+    );
+
+    // MOVE & DELETE
+    let (st_mv, _, _) = http_call(
+        bridge_addr,
+        b"MOVE /uploaded.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nDestination: http://127.0.0.1/renamed.bin\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_mv, 201);
+    assert!(vol_dir.join("renamed.bin").exists());
+
+    let (st_del, _, _) = http_call(
+        bridge_addr,
+        b"DELETE /renamed.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_del, 204);
+    assert!(!vol_dir.join("renamed.bin").exists());
+
+    // 4. Clean detach releases lease and closes WebDAV bridge listener.
+    assert!(matches!(
+        IpcClient::call(
+            &client_ep,
+            IpcRequest::Detach {
+                attachment_id: attachment.attachment_id,
+            }
+        )
+        .await
+        .expect("detach"),
+        IpcResponse::Detached { .. }
+    ));
+
+    client_services.shutdown().await;
+    host_services.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -42,14 +42,16 @@ mod tests {
     use clap::Parser;
     use tailcable_daemon::{
         DataSessionContext, DataSessionHandler, IpcClient, IpcEndpoint, IpcRequest, IpcResponse,
-        LanConfig, LocalUsbDeviceInfo, TailCableConfig, TailCableDaemon, TransportMode,
+        LanConfig, LocalAttachmentInfo, LocalUsbDeviceInfo, TailCableConfig, TailCableDaemon,
+        TransportMode,
     };
     use tailcable_net::{
         LanTransport, LinkPath, LinkQuality, LocalMockTransport, MeshConfig, MeshNodeInfo,
         MeshTransport, MockMeshHub,
     };
     use tailcable_proto::{
-        InferredDeviceMode, PhysicalSlotId, PortAddress, ShareMode, UsbDeviceSummary, UsbSpeed,
+        AccessPolicy, FastPathKind, InferredDeviceMode, PhysicalSlotId, PortAddress, ShareMode,
+        SharedSlotInfo, SlotState, UsbDeviceSummary, UsbSpeed,
     };
 
     use crate::cli::{
@@ -60,7 +62,10 @@ mod tests {
         apply_up_overrides, build_share_request, build_up_started_info, run_attach, run_detach,
         run_down, run_lan, run_list, run_peers, run_remote, run_share, run_status, run_unshare,
     };
-    use crate::output::{format_doctor_human, format_link_path, format_six_digit_code};
+    use crate::output::{
+        format_attachment_lines, format_doctor_human, format_link_path, format_shared_slot_line,
+        format_six_digit_code,
+    };
     use tailcable_sys::{DoctorReport, DoctorRole, DoctorStatus};
 
     struct NoopDataHandler;
@@ -214,6 +219,76 @@ mod tests {
         assert_eq!(arr[1]["optional"], false);
         assert_eq!(arr[2]["role"], "client_receive");
         assert_eq!(arr[2]["optional"], true);
+    }
+
+    #[test]
+    fn shared_slot_and_attachment_human_format_show_storage_and_adb_fastpath() {
+        let slot = SharedSlotInfo {
+            slot_id: "01-2".to_string(),
+            share_mode: ShareMode::PortSticky(PhysicalSlotId::new("01", vec![2])),
+            state: SlotState::Available,
+            policy: AccessPolicy::default(),
+            busid: Some("01-2".to_string()),
+            current_device: Some(UsbDeviceSummary {
+                vid: 0x346d,
+                pid: 0x5678,
+                manufacturer: Some("Generic".to_string()),
+                product: Some("USB Disk 20".to_string()),
+                serial: None,
+                speed: UsbSpeed::Super,
+                device_class: 0,
+                device_subclass: 0,
+                device_protocol: 0,
+                interfaces: Vec::new(),
+                inferred_mode: InferredDeviceMode::MassStorage,
+            }),
+            active_lease_holder: None,
+            host_os: Some("macos".to_string()),
+            preferred_fast_path: Some(FastPathKind::Storage),
+            storage_volume_name: Some("Ventoy".to_string()),
+        };
+        let slot_line = format_shared_slot_line(&slot);
+        assert!(slot_line.contains("[MassStorage]"));
+        assert!(slot_line.contains("[Storage Fast-Path: Ventoy]"));
+
+        let storage_att = LocalAttachmentInfo {
+            attachment_id: "mac-host/01-2".to_string(),
+            peer_addr: "mac-host".to_string(),
+            slot_id: "01-2".to_string(),
+            lease_id: "lease-1".to_string(),
+            sticky: true,
+            busid: Some("01-2".to_string()),
+            local_bridge_addr: Some("127.0.0.1:18555".parse().unwrap()),
+            state: SlotState::Attached,
+            link_warning: None,
+            fast_path: Some(FastPathKind::Storage),
+            mount_path: Some("/Users/dev/TailCable/Drives/Ventoy".to_string()),
+            volume_name: Some("Ventoy".to_string()),
+            webdav_url: Some("http://127.0.0.1:18555/".to_string()),
+        };
+        let storage_out = format_attachment_lines(&storage_att);
+        assert!(storage_out.contains("fast_path=storage"));
+        assert!(storage_out.contains("Mounted   : /Users/dev/TailCable/Drives/Ventoy (Ventoy)"));
+        assert!(storage_out.contains("WebDAV    : http://127.0.0.1:18555/"));
+
+        let adb_att = LocalAttachmentInfo {
+            attachment_id: "mac-host/01-1".to_string(),
+            peer_addr: "mac-host".to_string(),
+            slot_id: "01-1".to_string(),
+            lease_id: "lease-2".to_string(),
+            sticky: true,
+            busid: Some("01-1".to_string()),
+            local_bridge_addr: Some("127.0.0.1:15555".parse().unwrap()),
+            state: SlotState::Attached,
+            link_warning: None,
+            fast_path: Some(FastPathKind::Adb),
+            mount_path: None,
+            volume_name: None,
+            webdav_url: None,
+        };
+        let adb_out = format_attachment_lines(&adb_att);
+        assert!(adb_out.contains("fast_path=adb"));
+        assert!(adb_out.contains("ADB Direct: adb connect 127.0.0.1:15555"));
     }
 
     #[test]

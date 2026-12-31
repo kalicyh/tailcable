@@ -1,9 +1,9 @@
 import {
   ExternalLink,
+  LayoutGrid,
   Plus,
   Power,
   RefreshCw,
-  ShieldCheck,
   SlidersHorizontal,
   Wifi,
 } from "lucide-react";
@@ -45,21 +45,11 @@ export function FloatingTopBar() {
   const unpairedNearby = lanDiscoveredPeers.filter((p) => !p.paired);
   const hasAnyTopPeers = peers.length > 0 || unpairedNearby.length > 0;
 
-  const hostDotColor =
-    doctorSummary.hostStatus === "ok"
-      ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
-      : doctorSummary.hostStatus === "warn"
-        ? "bg-amber-400"
-        : "bg-rose-400";
-
-  const clientDotColor =
-    doctorSummary.clientStatus === "ok"
-      ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.9)]"
-      : doctorSummary.clientStatus === "fastpath"
-        ? "bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.85)]"
-        : doctorSummary.clientStatus === "warn"
-          ? "bg-amber-400"
-          : "bg-rose-400";
+  const hasMissingRequiredDriver =
+    doctorSummary.hostStatus === "fail" ||
+    doctorSummary.hostStatus === "warn" ||
+    doctorSummary.clientStatus === "fail" ||
+    doctorSummary.clientStatus === "warn";
 
   const handleStatusCapsuleClick = () => {
     if (needsLogin && loginUrl) {
@@ -264,7 +254,7 @@ export function FloatingTopBar() {
           type="button"
           data-testid="open-doctor-btn"
           aria-label={t("topbar.doctor")}
-          title={`${t("topbar.doctor")} (${t("doctor.legendHost")} / ${t("doctor.legendClient")})`}
+          title={t("topbar.doctor")}
           onClick={() => {
             if (activeDrawer === "doctor") {
               setActiveDrawer(null);
@@ -273,19 +263,21 @@ export function FloatingTopBar() {
               void refreshDoctor();
             }
           }}
-          className={`glass-pill flex h-8 cursor-pointer items-center gap-2 rounded-full px-3 text-[12px] font-medium transition-all ${
+          className={`glass-pill flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-all ${
             activeDrawer === "doctor"
               ? "ring-1 ring-sky-400/55 text-[var(--ink-primary)]"
               : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]"
           }`}
         >
-          <ShieldCheck className="h-3.5 w-3.5" />
+          <LayoutGrid className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">{t("topbar.doctor")}</span>
-          {/* Dual separate dots: Host Share (left) & Client Receive (right) */}
-          <span className="flex items-center gap-1" aria-hidden="true">
-            <span className={`h-1.5 w-1.5 rounded-full ${hostDotColor}`} />
-            <span className={`h-1.5 w-1.5 rounded-full ${clientDotColor}`} />
-          </span>
+          {hasMissingRequiredDriver && (
+            <span
+              data-testid="matrix-driver-alert-dot"
+              aria-hidden="true"
+              className="h-1.5 w-1.5 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]"
+            />
+          )}
         </button>
 
         <button

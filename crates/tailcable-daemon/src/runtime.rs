@@ -20,8 +20,9 @@ use tailcable_proto::{
     InferredDeviceMode, PortAddress, ShareMode, SlotState, UsbDeviceSummary,
 };
 use tailcable_sys::{
-    compute_devid, default_topology_provider, AttachedPortHandle, ClientVhciAdapter,
-    EnumeratedUsbDevice, HotplugEvent, TopologyProvider,
+    compute_devid, default_topology_provider, mount_webdav_volume, resolve_usb_storage_volumes,
+    unmount_webdav_volume, AttachedPortHandle, ClientVhciAdapter, EnumeratedUsbDevice,
+    HotplugEvent, StorageExportRoot, TopologyProvider,
 };
 use tailcable_usbip::{
     bridge_adb_stream_cancellable, open_adb_device_by_busid, AdbBridgeError, AdbUsbTransport,
@@ -29,7 +30,7 @@ use tailcable_usbip::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, RwLock};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -42,6 +43,7 @@ use crate::config::TailCableConfig;
 use crate::control::{evaluate_flash_warning, ControlClient, FastPathGrant};
 use crate::ipc::{LocalAttachmentInfo, LocalUsbDeviceInfo};
 use crate::lease::{PortStickyLeaseManager, PresentUsbDevice};
+use crate::webdav::{serve_webdav_stream, WebDavExportRoot, WebDavLockTable};
 use crate::{DaemonError, Result};
 
 /// Transport bundle produced by [`create_transport_for_config`], exposing both the
@@ -165,21 +167,74 @@ impl AdbBusSlot {
     }
 }
 
-/// Host-side [`DataSessionHandler`] that serves authenticated `:32400` streams via
-/// [`tailcable_usbip::UsbIpServerSession`] (standard USB/IP v1.1.1) or via the pure-Rust
-/// zero-VM USB-ADB ↔ TCP-ADB bridge when `ctx.fast_path == Some(FastPathKind::Adb)`.
+/// Shared `busid -> EnumeratedUsbDevice` metadata map populated by [`HostHotplugBridge`]
+/// so [`UsbIpDataHandler`] can resolve mounted USB storage volumes for the exact authorized
+/// `ctx.busid` when serving [`FastPathKind::Storage`] sessions.
+pub type EnumeratedDeviceMap = Arc<StdMutex<HashMap<String, EnumeratedUsbDevice>>>;
+
+/// Pluggable host-side resolver mapping a shared USB Mass Storage device to its OS-mounted
+/// filesystem volume(s) for [`FastPathKind::Storage`] WebDAV export.
+#[async_trait]
+pub trait StorageVolumeResolver: Send + Sync {
+    async fn resolve_volumes(&self, dev: &EnumeratedUsbDevice) -> Result<StorageExportRoot>;
+}
+
+/// Live OS-native [`StorageVolumeResolver`] backed by `tailcable_sys::resolve_usb_storage_volumes`.
+#[derive(Debug, Default)]
+pub struct SysStorageVolumeResolver;
+
+impl SysStorageVolumeResolver {
+    /// Creates a new live OS storage volume resolver.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+}
+
+#[async_trait]
+impl StorageVolumeResolver for SysStorageVolumeResolver {
+    async fn resolve_volumes(&self, dev: &EnumeratedUsbDevice) -> Result<StorageExportRoot> {
+        let vid = dev.summary.vid;
+        let pid = dev.summary.pid;
+        let serial = dev.summary.serial.clone();
+        let location_id = dev.location_id;
+        let bus_id = dev.bus_id.clone();
+        let port_chain = dev.port_chain.clone();
+
+        tokio::task::spawn_blocking(move || {
+            resolve_usb_storage_volumes(
+                vid,
+                pid,
+                serial.as_deref(),
+                location_id,
+                &bus_id,
+                &port_chain,
+            )
+            .map_err(DaemonError::from)
+        })
+        .await
+        .map_err(|err| DaemonError::TaskJoin(err.to_string()))?
+    }
+}
+
+/// Host-side [`DataSessionHandler`] that serves authenticated `:32400` streams via:
+/// - [`tailcable_usbip::UsbIpServerSession`] (standard USB/IP v1.1.1 when `fast_path == None`),
+/// - pure-Rust zero-VM USB-ADB ↔ TCP-ADB bridge (`FastPathKind::Adb`), or
+/// - pure-Rust RFC 4918 streaming WebDAV server (`FastPathKind::Storage`, concurrent HTTP/1.1).
 ///
 /// Security invariant: each session is strictly scoped to the single `ctx.busid`
 /// authorized by the consumed one-time `session_token`, preventing a peer leased on
-/// one slot from importing another slot registered in the shared [`DeviceRegistry`].
+/// one slot from importing or browsing another slot registered on this host.
 pub struct UsbIpDataHandler {
     registry: Arc<DeviceRegistry>,
     adb_factory: Arc<dyn AdbTransportFactory>,
     adb_slots: StdMutex<HashMap<String, Arc<AdbBusSlot>>>,
+    enumerated_devices: EnumeratedDeviceMap,
+    storage_resolver: Arc<dyn StorageVolumeResolver>,
+    webdav_locks: StdMutex<HashMap<String, Arc<WebDavLockTable>>>,
 }
 
 impl UsbIpDataHandler {
-    /// Creates a new `UsbIpDataHandler` backed by `registry` and live `nusb` ADB fast-path.
+    /// Creates a new `UsbIpDataHandler` backed by `registry` and live `nusb` / OS fast-paths.
     pub fn new(registry: Arc<DeviceRegistry>) -> Arc<Self> {
         Self::with_adb_factory(registry, NusbAdbTransportFactory::new())
     }
@@ -189,10 +244,28 @@ impl UsbIpDataHandler {
         registry: Arc<DeviceRegistry>,
         adb_factory: Arc<dyn AdbTransportFactory>,
     ) -> Arc<Self> {
+        Self::with_factories(
+            registry,
+            adb_factory,
+            Arc::new(StdMutex::new(HashMap::new())),
+            SysStorageVolumeResolver::new(),
+        )
+    }
+
+    /// Creates a new `UsbIpDataHandler` with explicit ADB and Storage fast-path wiring.
+    pub fn with_factories(
+        registry: Arc<DeviceRegistry>,
+        adb_factory: Arc<dyn AdbTransportFactory>,
+        enumerated_devices: EnumeratedDeviceMap,
+        storage_resolver: Arc<dyn StorageVolumeResolver>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             registry,
             adb_factory,
             adb_slots: StdMutex::new(HashMap::new()),
+            enumerated_devices,
+            storage_resolver,
+            webdav_locks: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -210,6 +283,14 @@ impl UsbIpDataHandler {
             .entry(busid.to_string())
             .or_insert_with(AdbBusSlot::new)
             .clone()
+    }
+
+    fn webdav_locks_for(&self, busid: &str) -> Arc<WebDavLockTable> {
+        let mut guard = self
+            .webdav_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry(busid.to_string()).or_default().clone()
     }
 }
 
@@ -266,6 +347,35 @@ impl DataSessionHandler for UsbIpDataHandler {
                     Ok(()) | Err(AdbBridgeError::Cancelled) => Ok(()),
                     Err(err) => Err(DaemonError::UsbIp(err.to_string())),
                 }
+            }
+            Some(FastPathKind::Storage) => {
+                // Storage Fast-Path runs concurrently across parallel HTTP/1.1 WebDAV streams
+                // (macOS `webdavfs` opens multiple connections simultaneously), strictly scoped
+                // to the authorized `ctx.busid`.
+                let dev = {
+                    let guard = self
+                        .enumerated_devices
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.get(&ctx.busid).cloned()
+                }
+                .ok_or_else(|| {
+                    DaemonError::UsbIp(format!(
+                        "no enumerated USB storage device metadata found for authorized busid '{}'",
+                        ctx.busid
+                    ))
+                })?;
+
+                let export_root: WebDavExportRoot =
+                    self.storage_resolver.resolve_volumes(&dev).await?.into();
+                let locks = self.webdav_locks_for(&ctx.busid);
+                debug!(
+                    peer = %ctx.peer.hostname,
+                    busid = %ctx.busid,
+                    volume = %export_root.display_name(),
+                    "serving Storage Fast-Path WebDAV stream"
+                );
+                serve_webdav_stream(export_root, locks, stream, CancellationToken::new()).await
             }
             Some(other) => Err(DaemonError::UsbIp(format!(
                 "fast-path {:?} stream dispatched to USB/IP handler for busid '{}'",
@@ -391,12 +501,16 @@ impl Drop for HostHotplugHandle {
 }
 
 /// Bridges OS USB topology & hotplug events (`TopologyProvider`) with
-/// [`PortStickyLeaseManager`] and [`DeviceRegistry`] for live USB/IP sharing.
+/// [`PortStickyLeaseManager`], [`DeviceRegistry`], and [`StorageVolumeResolver`]
+/// for live USB/IP and macOS Storage Fast-Path sharing.
 pub struct HostHotplugBridge {
     topology: Arc<dyn TopologyProvider>,
     leases: Arc<PortStickyLeaseManager>,
     registry: Arc<DeviceRegistry>,
     backend_factory: Arc<dyn HostDeviceBackendFactory>,
+    enumerated_devices: EnumeratedDeviceMap,
+    storage_resolver: Arc<dyn StorageVolumeResolver>,
+    prefer_host_storage_fastpath: bool,
 }
 
 impl HostHotplugBridge {
@@ -407,11 +521,36 @@ impl HostHotplugBridge {
         registry: Arc<DeviceRegistry>,
         backend_factory: Arc<dyn HostDeviceBackendFactory>,
     ) -> Arc<Self> {
+        Self::with_storage_fastpath(
+            topology,
+            leases,
+            registry,
+            backend_factory,
+            Arc::new(StdMutex::new(HashMap::new())),
+            SysStorageVolumeResolver::new(),
+            cfg!(target_os = "macos"),
+        )
+    }
+
+    /// Creates a `HostHotplugBridge` with explicit Storage Fast-Path wiring (for tests & live daemon).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_storage_fastpath(
+        topology: Arc<dyn TopologyProvider>,
+        leases: Arc<PortStickyLeaseManager>,
+        registry: Arc<DeviceRegistry>,
+        backend_factory: Arc<dyn HostDeviceBackendFactory>,
+        enumerated_devices: EnumeratedDeviceMap,
+        storage_resolver: Arc<dyn StorageVolumeResolver>,
+        prefer_host_storage_fastpath: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             topology,
             leases,
             registry,
             backend_factory,
+            enumerated_devices,
+            storage_resolver,
+            prefer_host_storage_fastpath,
         })
     }
 
@@ -419,6 +558,11 @@ impl HostHotplugBridge {
     pub fn live(leases: Arc<PortStickyLeaseManager>, registry: Arc<DeviceRegistry>) -> Arc<Self> {
         let topology: Arc<dyn TopologyProvider> = Arc::from(default_topology_provider());
         Self::new(topology, leases, registry, NusbDeviceBackendFactory::new())
+    }
+
+    /// Returns the shared `busid -> EnumeratedUsbDevice` map populated on capture.
+    pub fn enumerated_devices(&self) -> EnumeratedDeviceMap {
+        Arc::clone(&self.enumerated_devices)
     }
 
     /// Enumerates locally connected physical USB devices with resolved USB2/USB3 companion ports
@@ -491,7 +635,7 @@ impl HostHotplugBridge {
             return Ok(None);
         };
 
-        self.capture_and_notify(&dev).await?;
+        self.capture_and_notify(&dev, false).await?;
         Ok(Some(enumerated_to_present(&dev)))
     }
 
@@ -507,7 +651,7 @@ impl HostHotplugBridge {
                     .matches_device(&dev.bus_id, &dev.port_chain, &dev.summary)
             });
             if matches_any {
-                match self.capture_and_notify(&dev).await {
+                match self.capture_and_notify(&dev, false).await {
                     Ok(()) => captured += 1,
                     Err(err) => {
                         warn!(
@@ -534,7 +678,7 @@ impl HostHotplugBridge {
                 if !matches_any {
                     return;
                 }
-                if let Err(err) = self.capture_and_notify(&dev).await {
+                if let Err(err) = self.capture_and_notify(&dev, true).await {
                     warn!(
                         busid = %dev.busid,
                         vid = format_args!("{:04x}", dev.summary.vid),
@@ -550,6 +694,13 @@ impl HostHotplugBridge {
             } => {
                 if let Some(dev) = last_known {
                     self.registry.unregister(&dev.busid);
+                    {
+                        let mut guard = self
+                            .enumerated_devices
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.remove(&dev.busid);
+                    }
                     let notes = self.leases.on_device_departed(
                         &dev.bus_id,
                         &dev.port_chain,
@@ -568,6 +719,11 @@ impl HostHotplugBridge {
     /// Unregisters a device from [`DeviceRegistry`] (e.g. when a slot is unshared).
     pub fn unregister_busid(&self, busid: &str) {
         self.registry.unregister(busid);
+        let mut guard = self
+            .enumerated_devices
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(busid);
     }
 
     /// Starts watching live OS USB hotplug events in a background task.
@@ -599,7 +755,114 @@ impl HostHotplugBridge {
         })
     }
 
-    async fn capture_and_notify(&self, dev: &EnumeratedUsbDevice) -> Result<()> {
+    async fn resolve_storage_volumes_for_capture(
+        &self,
+        dev: &EnumeratedUsbDevice,
+        retry_on_hotplug: bool,
+    ) -> Result<StorageExportRoot> {
+        let max_attempts = if retry_on_hotplug && cfg!(target_os = "macos") {
+            // macOS DiskArbitration often mounts `/Volumes/<Name>` 300ms-1500ms after
+            // IOKit USB arrival; retry briefly on live hotplug before falling back.
+            8usize
+        } else {
+            1usize
+        };
+        let mut last_err = None;
+        for attempt in 0..max_attempts {
+            match self.storage_resolver.resolve_volumes(dev).await {
+                Ok(root) => return Ok(root),
+                Err(err) => {
+                    last_err = Some(err);
+                    if attempt + 1 < max_attempts {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        }
+        Err(last_err.expect("max_attempts is at least 1"))
+    }
+
+    async fn capture_and_notify(
+        &self,
+        dev: &EnumeratedUsbDevice,
+        retry_on_hotplug: bool,
+    ) -> Result<()> {
+        {
+            let mut guard = self
+                .enumerated_devices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(dev.busid.clone(), dev.clone());
+        }
+
+        let is_mass_storage = matches!(
+            dev.summary.inferred_mode,
+            InferredDeviceMode::MassStorage | InferredDeviceMode::Uf2MassStorage
+        );
+
+        if self.prefer_host_storage_fastpath && is_mass_storage {
+            match self
+                .resolve_storage_volumes_for_capture(dev, retry_on_hotplug)
+                .await
+            {
+                Ok(export_root) => {
+                    let volume_name = export_root.display_name().to_string();
+                    // Best-effort raw USB backend registration; on macOS Mass Storage devices
+                    // SIP/IOUSBMassStorageDriver may prevent raw `nusb` open, which MUST NOT
+                    // block File-Level Storage Fast-Path sharing!
+                    match self.backend_factory.open_device(dev).await {
+                        Ok(backend) => {
+                            self.registry
+                                .register_with_busid(dev.busid.clone(), backend);
+                        }
+                        Err(err) => {
+                            debug!(
+                                busid = %dev.busid,
+                                volume = %volume_name,
+                                error = %err,
+                                "raw USB open skipped for macOS Mass Storage; serving via File-Level Storage Fast-Path"
+                            );
+                        }
+                    }
+
+                    let present = enumerated_to_present(dev);
+                    let notes = self.leases.on_device_arrived_with_fast_path(
+                        present,
+                        Some(FastPathKind::Storage),
+                        Some(volume_name.clone()),
+                    );
+                    info!(
+                        busid = %dev.busid,
+                        volume = %volume_name,
+                        notifications = notes.len(),
+                        "captured USB Mass Storage device via File-Level Storage Fast-Path"
+                    );
+                    return Ok(());
+                }
+                Err(resolve_err) => {
+                    // If the user explicitly unmounted the drive (or volume resolution failed),
+                    // try raw USB open as fallback; if raw open also fails, surface the clear
+                    // volume-resolution guidance.
+                    match self.backend_factory.open_device(dev).await {
+                        Ok(backend) => {
+                            self.registry
+                                .register_with_busid(dev.busid.clone(), backend);
+                            let present = enumerated_to_present(dev);
+                            let notes = self.leases.on_device_arrived(present);
+                            info!(
+                                busid = %dev.busid,
+                                mode = %dev.summary.inferred_mode,
+                                notifications = notes.len(),
+                                "captured unmounted USB Mass Storage device via raw USB/IP"
+                            );
+                            return Ok(());
+                        }
+                        Err(_) => return Err(resolve_err),
+                    }
+                }
+            }
+        }
+
         let backend = self.backend_factory.open_device(dev).await?;
         // Register in DeviceRegistry BEFORE emitting SlotDeviceReady so an immediate
         // client OP_REQ_IMPORT after receiving the event never races with registration.
@@ -665,9 +928,17 @@ pub struct StickyAttachOptions {
     /// Route [`InferredDeviceMode::Adb`] devices over the zero-VM native ADB TCP fast-path
     /// (`127.0.0.1:15555..15575`) instead of requiring a Linux Micro-VM / kernel VHCI driver.
     pub prefer_adb_fastpath: bool,
-    /// When using the native ADB fast-path, run a best-effort non-blocking `adb connect` /
-    /// `adb disconnect` if the `adb` CLI binary is installed locally.
+    /// When using the native ADB fast-path, auto-register with `127.0.0.1:5037` / `adb connect`.
     pub auto_adb_connect: bool,
+    /// Force [`InferredDeviceMode::MassStorage`] / [`InferredDeviceMode::Uf2MassStorage`] devices
+    /// onto [`FastPathKind::Storage`] even when Host A did not advertise `preferred_fast_path`.
+    /// (macOS Host A advertises `preferred_fast_path: Some(FastPathKind::Storage)` automatically,
+    /// so Windows/Linux hosts keep full raw USB/IP block passthrough when this is `false`.)
+    pub prefer_storage_fastpath: bool,
+    /// When attaching via [`FastPathKind::Storage`], automatically mount the local loopback WebDAV
+    /// endpoint into the client OS (`~/TailCable/Drives/<vol>` on macOS, drive letter on Windows,
+    /// `gio mount` on Linux) and unmount cleanly on detach/shutdown.
+    pub auto_mount_storage: bool,
 }
 
 /// Default TCP port for the local ADB SmartSocket server (`127.0.0.1:5037`).
@@ -676,6 +947,12 @@ pub const DEFAULT_ADB_SERVER_PORT: u16 = 5037;
 pub const ADB_FASTPATH_PORT_START: u16 = 15555;
 /// Last preferred local TCP port before falling back to an ephemeral loopback port.
 pub const ADB_FASTPATH_PORT_END: u16 = 15575;
+/// First preferred local TCP port for USB Mass Storage File-Level WebDAV bridges.
+pub const STORAGE_FASTPATH_PORT_START: u16 = 18555;
+/// Last preferred local TCP port for USB Mass Storage File-Level WebDAV bridges.
+pub const STORAGE_FASTPATH_PORT_END: u16 = 18575;
+/// Maximum concurrent local WebDAV TCP connections bridged per storage attachment.
+const MAX_CONCURRENT_STORAGE_CONNS: usize = 64;
 /// Maximum age at which the pre-fetched initial fast-path token is reused directly before
 /// minting a fresh token via `ControlClient::request_fast_path`.
 const INITIAL_FASTPATH_TOKEN_MAX_AGE: Duration = Duration::from_secs(5);
@@ -949,6 +1226,257 @@ impl Drop for AdbFastPathBridgeHandle {
     }
 }
 
+/// Handle to a persistent loopback WebDAV TCP bridge (`127.0.0.1:18555..18575`) forwarding
+/// concurrent local OS WebDAV connections (`mount_webdav` / Windows WebClient / `gio`) over
+/// TailCable's encrypted `:32400` Data Plane via [`FastPathKind::Storage`].
+struct StorageFastPathBridgeHandle {
+    local_addr: SocketAddr,
+    webdav_url: String,
+    volume_name: String,
+    mount_path: Option<PathBuf>,
+    auto_mounted: bool,
+    shutdown: CancellationToken,
+    task: Option<JoinHandle<()>>,
+}
+
+impl StorageFastPathBridgeHandle {
+    const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    fn webdav_url(&self) -> &str {
+        &self.webdav_url
+    }
+
+    fn volume_name(&self) -> &str {
+        &self.volume_name
+    }
+
+    fn mount_path_string(&self) -> Option<String> {
+        self.mount_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start(
+        transport: Arc<dyn MeshTransport>,
+        client: Arc<ControlClient>,
+        peer_addr: String,
+        slot_id: String,
+        busid: String,
+        initial_grant: FastPathGrant,
+        preferred_volume_name: Option<String>,
+        auto_mount_storage: bool,
+    ) -> Result<Self> {
+        let listener =
+            bind_loopback_port_range(STORAGE_FASTPATH_PORT_START, STORAGE_FASTPATH_PORT_END)?;
+        let local_addr = listener.local_addr()?;
+        let webdav_url = format!("http://{local_addr}/");
+        let volume_name = initial_grant
+            .volume_name
+            .clone()
+            .or(preferred_volume_name)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("USB-{slot_id}"));
+
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let cached_grant = Arc::new(StdMutex::new(Some((initial_grant, Instant::now()))));
+        let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_STORAGE_CONNS));
+
+        let slot_for_loop = slot_id.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = task_shutdown.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+
+                let (mut local_stream, remote_client) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if task_shutdown.is_cancelled() {
+                            break;
+                        }
+                        warn!(error = %err, "Storage Fast-Path WebDAV TCP accept failed");
+                        continue;
+                    }
+                };
+                let _ = local_stream.set_nodelay(true);
+
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+
+                let conn_transport = Arc::clone(&transport);
+                let conn_client = Arc::clone(&client);
+                let conn_cached = Arc::clone(&cached_grant);
+                let conn_peer = peer_addr.clone();
+                let conn_slot = slot_for_loop.clone();
+                let conn_busid = busid.clone();
+                let conn_cancel = task_shutdown.child_token();
+
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let cached = {
+                        let mut guard = conn_cached
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.take()
+                    };
+
+                    let grant = match cached {
+                        Some((g, issued_at))
+                            if issued_at.elapsed() < INITIAL_FASTPATH_TOKEN_MAX_AGE =>
+                        {
+                            Ok(g)
+                        }
+                        _ => {
+                            conn_client
+                                .request_fast_path(&conn_slot, FastPathKind::Storage)
+                                .await
+                        }
+                    };
+
+                    let grant = match grant {
+                        Ok(g) => g,
+                        Err(err) => {
+                            warn!(
+                                slot_id = %conn_slot,
+                                error = %err,
+                                "failed to mint Storage Fast-Path session token for WebDAV connection"
+                            );
+                            return;
+                        }
+                    };
+
+                    let mut mesh_stream = match conn_transport
+                        .dial(&conn_peer, grant.data_port)
+                        .await
+                    {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(
+                                peer = %conn_peer,
+                                port = grant.data_port,
+                                error = %err,
+                                "failed to dial Host Data Plane for Storage Fast-Path connection"
+                            );
+                            return;
+                        }
+                    };
+
+                    let hs = DataStreamHandshake::new_fast_path(
+                        grant.session_token,
+                        conn_busid.clone(),
+                        FastPathKind::Storage,
+                    );
+                    if let Err(err) = write_data_handshake(&mut mesh_stream, &hs).await {
+                        warn!(
+                            busid = %conn_busid,
+                            error = %err,
+                            "failed to write Storage Fast-Path handshake"
+                        );
+                        return;
+                    }
+
+                    trace_storage_conn(remote_client, &conn_busid);
+                    let res = tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => Ok((0u64, 0u64)),
+                        copied = tokio::io::copy_bidirectional(&mut local_stream, &mut mesh_stream) => copied,
+                    };
+                    if let Err(err) = res {
+                        debug!(
+                            %remote_client,
+                            busid = %conn_busid,
+                            error = %err,
+                            "Storage Fast-Path WebDAV connection ended"
+                        );
+                    }
+                });
+            }
+        });
+
+        let (mount_path, auto_mounted, final_volume_name, final_webdav_url) = if auto_mount_storage
+        {
+            let mount_info = mount_webdav_volume(&webdav_url, &volume_name, &slot_id).await;
+            if mount_info.auto_mounted {
+                info!(
+                    slot_id = %slot_id,
+                    volume = %mount_info.volume_name,
+                    mount_path = ?mount_info.mount_path,
+                    webdav_url = %mount_info.webdav_url,
+                    "auto-mounted remote USB storage via File-Level Fast-Path"
+                );
+            } else {
+                info!(
+                    slot_id = %slot_id,
+                    volume = %mount_info.volume_name,
+                    webdav_url = %mount_info.webdav_url,
+                    note = ?mount_info.note,
+                    "Storage Fast-Path WebDAV bridge active (OS auto-mount unavailable)"
+                );
+            }
+            (
+                mount_info.mount_path,
+                mount_info.auto_mounted,
+                mount_info.volume_name,
+                mount_info.webdav_url,
+            )
+        } else {
+            (None, false, volume_name, webdav_url)
+        };
+
+        Ok(Self {
+            local_addr,
+            webdav_url: final_webdav_url,
+            volume_name: final_volume_name,
+            mount_path,
+            auto_mounted,
+            shutdown,
+            task: Some(task),
+        })
+    }
+
+    async fn shutdown(mut self) {
+        // CRITICAL ORDER: unmount the OS WebDAV mountpoint BEFORE cancelling/stopping the local
+        // TCP listener so macOS `umount` / Windows `net use /delete` / Linux `gio mount -u`
+        // flushes cleanly without hanging on a dead server!
+        let mount_path = self.mount_path.take();
+        if self.auto_mounted || mount_path.is_some() {
+            let target = mount_path.as_deref().unwrap_or(std::path::Path::new(""));
+            if let Err(err) = unmount_webdav_volume(target, &self.webdav_url).await {
+                warn!(
+                    mount_path = %target.display(),
+                    webdav_url = %self.webdav_url,
+                    error = %err,
+                    "failed to unmount WebDAV volume during Storage Fast-Path shutdown"
+                );
+            }
+        }
+        self.shutdown.cancel();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for StorageFastPathBridgeHandle {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+fn trace_storage_conn(remote_client: SocketAddr, busid: &str) {
+    debug!(%remote_client, %busid, "bridging local WebDAV client over Storage Fast-Path");
+}
+
 enum ActiveClientTransport {
     UsbIp {
         bridge: LoopbackBridgeHandle,
@@ -957,6 +1485,19 @@ enum ActiveClientTransport {
     AdbFastPath {
         bridge: AdbFastPathBridgeHandle,
     },
+    StorageFastPath {
+        bridge: StorageFastPathBridgeHandle,
+    },
+}
+
+struct AttachOutcome {
+    transport: ActiveClientTransport,
+    local_addr: SocketAddr,
+    vhci_handle: Option<AttachedPortHandle>,
+    fast_path: Option<FastPathKind>,
+    mount_path: Option<String>,
+    volume_name: Option<String>,
+    webdav_url: Option<String>,
 }
 
 /// Running handle to a client-side [`StickyAttachSupervisor`].
@@ -1048,6 +1589,7 @@ impl StickyAttachSupervisor {
             supports_usbip: true,
             supports_fastpath_serial: cfg!(target_os = "macos"),
             supports_fastpath_adb: options.prefer_adb_fastpath || cfg!(target_os = "macos"),
+            supports_fastpath_storage: true,
             sticky_reenumeration: cfg.sticky,
         };
 
@@ -1070,7 +1612,14 @@ impl StickyAttachSupervisor {
 
         let mut active_transport: Option<ActiveClientTransport> = None;
 
-        let (initial_local_addr, initial_state) = if let (Some(busid), Some(device), Some(token)) =
+        let (
+            initial_local_addr,
+            initial_state,
+            initial_fast_path,
+            initial_mount_path,
+            initial_volume_name,
+            initial_webdav_url,
+        ) = if let (Some(busid), Some(device), Some(token)) =
             (&acquired.busid, &acquired.device, &acquired.session_token)
         {
             match attach_device_for_mode(
@@ -1083,23 +1632,32 @@ impl StickyAttachSupervisor {
                 busid,
                 device,
                 token.clone(),
+                acquired.preferred_fast_path,
+                acquired.storage_volume_name.clone(),
             )
             .await
             {
-                Ok((attached, local_addr, vhci_handle)) => {
+                Ok(outcome) => {
                     if let Some(h) = &hook {
                         h.on_event(StickyAttachEvent::Attached {
                             slot_id: cfg.slot_id.clone(),
                             busid: busid.clone(),
-                            local_bridge_addr: local_addr,
+                            local_bridge_addr: outcome.local_addr,
                             device: Box::new(device.clone()),
-                            vhci_handle,
+                            vhci_handle: outcome.vhci_handle,
                         })
                         .await;
                     }
 
-                    active_transport = Some(attached);
-                    (Some(local_addr), SlotState::Attached)
+                    active_transport = Some(outcome.transport);
+                    (
+                        Some(outcome.local_addr),
+                        SlotState::Attached,
+                        outcome.fast_path,
+                        outcome.mount_path,
+                        outcome.volume_name,
+                        outcome.webdav_url,
+                    )
                 }
                 Err(err) => {
                     let _ = client.release_lease(&lease_id).await;
@@ -1107,7 +1665,7 @@ impl StickyAttachSupervisor {
                 }
             }
         } else {
-            (None, SlotState::WaitingDevice)
+            (None, SlotState::WaitingDevice, None, None, None, None)
         };
 
         let attachment_id = format!("{}/{}", cfg.peer_addr, cfg.slot_id);
@@ -1121,6 +1679,10 @@ impl StickyAttachSupervisor {
             local_bridge_addr: initial_local_addr,
             state: initial_state,
             link_warning: None,
+            fast_path: initial_fast_path,
+            mount_path: initial_mount_path,
+            volume_name: initial_volume_name,
+            webdav_url: initial_webdav_url,
         }));
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -1162,6 +1724,10 @@ impl StickyAttachSupervisor {
                                     let mut guard = task_snapshot.write().await;
                                     guard.state = SlotState::Reenumerating;
                                     guard.local_bridge_addr = None;
+                                    guard.fast_path = None;
+                                    guard.mount_path = None;
+                                    guard.volume_name = None;
+                                    guard.webdav_url = None;
                                 }
                                 if let Some(h) = &hook {
                                     h.on_event(StickyAttachEvent::Reenumerating {
@@ -1188,6 +1754,8 @@ impl StickyAttachSupervisor {
                                 device,
                                 session_token,
                                 data_port,
+                                preferred_fast_path,
+                                storage_volume_name,
                             }) if ev_lease == lease_id => {
                                 if !cfg.sticky && had_attached {
                                     continue;
@@ -1214,29 +1782,35 @@ impl StickyAttachSupervisor {
                                     &busid,
                                     &device,
                                     session_token,
+                                    preferred_fast_path,
+                                    storage_volume_name,
                                 )
                                 .await
                                 {
-                                    Ok((attached, local_addr, vhci_handle)) => {
+                                    Ok(outcome) => {
                                         {
                                             let mut guard = task_snapshot.write().await;
                                             guard.state = SlotState::Attached;
                                             guard.busid = Some(busid.clone());
-                                            guard.local_bridge_addr = Some(local_addr);
+                                            guard.local_bridge_addr = Some(outcome.local_addr);
+                                            guard.fast_path = outcome.fast_path;
+                                            guard.mount_path = outcome.mount_path;
+                                            guard.volume_name = outcome.volume_name;
+                                            guard.webdav_url = outcome.webdav_url;
                                         }
 
                                         if let Some(h) = &hook {
                                             h.on_event(StickyAttachEvent::Attached {
                                                 slot_id,
                                                 busid,
-                                                local_bridge_addr: local_addr,
+                                                local_bridge_addr: outcome.local_addr,
                                                 device: Box::new(device),
-                                                vhci_handle,
+                                                vhci_handle: outcome.vhci_handle,
                                             })
                                             .await;
                                         }
 
-                                        active_transport = Some(attached);
+                                        active_transport = Some(outcome.transport);
                                         had_attached = true;
                                     }
                                     Err(err) => {
@@ -1260,6 +1834,10 @@ impl StickyAttachSupervisor {
                                     let mut guard = task_snapshot.write().await;
                                     guard.state = SlotState::Available;
                                     guard.local_bridge_addr = None;
+                                    guard.fast_path = None;
+                                    guard.mount_path = None;
+                                    guard.volume_name = None;
+                                    guard.webdav_url = None;
                                 }
                                 if let Some(h) = &hook {
                                     h.on_event(StickyAttachEvent::Revoked { slot_id, reason }).await;
@@ -1321,11 +1899,54 @@ async fn attach_device_for_mode(
     busid: &str,
     device: &UsbDeviceSummary,
     usbip_token: String,
-) -> Result<(
-    ActiveClientTransport,
-    SocketAddr,
-    Option<AttachedPortHandle>,
-)> {
+    preferred_fast_path: Option<FastPathKind>,
+    storage_volume_name: Option<String>,
+) -> Result<AttachOutcome> {
+    let is_mass_storage = matches!(
+        device.inferred_mode,
+        InferredDeviceMode::MassStorage | InferredDeviceMode::Uf2MassStorage
+    );
+    let use_storage_fastpath = preferred_fast_path == Some(FastPathKind::Storage)
+        || (options.prefer_storage_fastpath && is_mass_storage);
+
+    if use_storage_fastpath {
+        let initial_grant = client
+            .request_fast_path(&cfg.slot_id, FastPathKind::Storage)
+            .await?;
+        let bridge = StorageFastPathBridgeHandle::start(
+            Arc::clone(transport),
+            Arc::clone(client),
+            cfg.peer_addr.clone(),
+            cfg.slot_id.clone(),
+            busid.to_string(),
+            initial_grant,
+            storage_volume_name,
+            options.auto_mount_storage,
+        )
+        .await?;
+        let local_addr = bridge.local_addr();
+        let mount_path = bridge.mount_path_string();
+        let volume_name = Some(bridge.volume_name().to_string());
+        let webdav_url = Some(bridge.webdav_url().to_string());
+        info!(
+            slot_id = %cfg.slot_id,
+            busid = %busid,
+            %local_addr,
+            volume = ?volume_name,
+            mount_path = ?mount_path,
+            "attached USB storage device via File-Level Storage Fast-Path"
+        );
+        return Ok(AttachOutcome {
+            transport: ActiveClientTransport::StorageFastPath { bridge },
+            local_addr,
+            vhci_handle: None,
+            fast_path: Some(FastPathKind::Storage),
+            mount_path,
+            volume_name,
+            webdav_url,
+        });
+    }
+
     if options.prefer_adb_fastpath && device.inferred_mode == InferredDeviceMode::Adb {
         let initial_grant = client
             .request_fast_path(&cfg.slot_id, FastPathKind::Adb)
@@ -1347,11 +1968,15 @@ async fn attach_device_for_mode(
             %local_addr,
             "attached ADB device via zero-VM native ADB fast-path"
         );
-        return Ok((
-            ActiveClientTransport::AdbFastPath { bridge },
+        return Ok(AttachOutcome {
+            transport: ActiveClientTransport::AdbFastPath { bridge },
             local_addr,
-            None,
-        ));
+            vhci_handle: None,
+            fast_path: Some(FastPathKind::Adb),
+            mount_path: None,
+            volume_name: None,
+            webdav_url: None,
+        });
     }
 
     let bridge_scope = if cfg!(target_os = "macos") && vhci.is_some() {
@@ -1381,14 +2006,18 @@ async fn attach_device_for_mode(
         None
     };
 
-    Ok((
-        ActiveClientTransport::UsbIp {
+    Ok(AttachOutcome {
+        transport: ActiveClientTransport::UsbIp {
             bridge,
             vhci_handle: vhci_handle.clone(),
         },
         local_addr,
         vhci_handle,
-    ))
+        fast_path: None,
+        mount_path: None,
+        volume_name: None,
+        webdav_url: None,
+    })
 }
 
 async fn detach_active_transport(
@@ -1415,12 +2044,19 @@ async fn detach_active_transport(
         Some(ActiveClientTransport::AdbFastPath { bridge }) => {
             bridge.shutdown().await;
         }
+        Some(ActiveClientTransport::StorageFastPath { bridge }) => {
+            bridge.shutdown().await;
+        }
         None => {}
     }
 }
 
 fn bind_adb_fastpath_listener() -> Result<TcpListener> {
-    for port in ADB_FASTPATH_PORT_START..=ADB_FASTPATH_PORT_END {
+    bind_loopback_port_range(ADB_FASTPATH_PORT_START, ADB_FASTPATH_PORT_END)
+}
+
+fn bind_loopback_port_range(start_port: u16, end_port: u16) -> Result<TcpListener> {
+    for port in start_port..=end_port {
         match bind_loopback_tcp_port(port) {
             Ok(listener) => return Ok(listener),
             Err(err)

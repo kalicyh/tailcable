@@ -485,6 +485,9 @@ async fn control_codec_round_trips_requests_responses_and_events() {
                     busid: Some("2-3".into()),
                     current_device: Some(device.clone()),
                     active_lease_holder: None,
+                    host_os: Some("macos".into()),
+                    preferred_fast_path: Some(FastPathKind::Storage),
+                    storage_volume_name: Some("Ventoy".into()),
                 }],
             },
         ),
@@ -497,6 +500,7 @@ async fn control_codec_round_trips_requests_responses_and_events() {
                     supports_usbip: true,
                     supports_fastpath_serial: true,
                     supports_fastpath_adb: true,
+                    supports_fastpath_storage: true,
                     sticky_reenumeration: true,
                 },
             },
@@ -516,6 +520,8 @@ async fn control_codec_round_trips_requests_responses_and_events() {
                 device: Some(Box::new(device.clone())),
                 session_token: Some("tok-one-time-1".into()),
                 data_port: DEFAULT_DATA_PORT,
+                preferred_fast_path: Some(FastPathKind::Storage),
+                storage_volume_name: Some("Ventoy".into()),
             },
         ),
         ControlFrame::request(
@@ -535,16 +541,17 @@ async fn control_codec_round_trips_requests_responses_and_events() {
             4,
             ControlRequest::RequestFastPath {
                 slot_id: "2-3".into(),
-                kind: FastPathKind::Serial,
+                kind: FastPathKind::Storage,
             },
         ),
         ControlFrame::response(
             4,
             ControlResponse::FastPathReady {
                 slot_id: "2-3".into(),
-                kind: FastPathKind::Serial,
-                session_token: "tok-serial-1".into(),
+                kind: FastPathKind::Storage,
+                session_token: "tok-storage-1".into(),
                 data_port: DEFAULT_DATA_PORT,
+                volume_name: Some("Ventoy".into()),
             },
         ),
         ControlFrame::request(
@@ -573,6 +580,8 @@ async fn control_codec_round_trips_requests_responses_and_events() {
             device,
             session_token: "tok-one-time-2".into(),
             data_port: DEFAULT_DATA_PORT,
+            preferred_fast_path: None,
+            storage_volume_name: None,
         }),
         ControlFrame::event(HostPushEvent::SlotRevoked {
             lease_id: "lease-001".into(),
@@ -793,4 +802,41 @@ fn control_codec_handles_fragmented_reads() {
     }
     assert_eq!(decoded, Some(frame));
     assert!(partial.is_empty());
+}
+
+#[test]
+fn storage_fast_path_wire_fields_are_backward_compatible() {
+    // Legacy SharedSlotInfo / ClientCapabilities / FastPathReady JSON lacking new storage fields
+    // must deserialize cleanly with None / false defaults.
+    let legacy_caps: ClientCapabilities = serde_json::from_str(
+        r#"{"platform":"macos","supports_usbip":true,"supports_fastpath_adb":true}"#,
+    )
+    .expect("parse legacy ClientCapabilities");
+    assert!(!legacy_caps.supports_fastpath_storage);
+
+    let legacy_fp: ControlResponse = serde_json::from_str(
+        r#"{"type":"fast_path_ready","slot_id":"2-3","kind":"adb","session_token":"tok","data_port":32400}"#,
+    )
+    .expect("parse legacy FastPathReady");
+    assert!(matches!(
+        legacy_fp,
+        ControlResponse::FastPathReady {
+            kind: FastPathKind::Adb,
+            volume_name: None,
+            ..
+        }
+    ));
+
+    let storage_fp: ControlResponse = serde_json::from_str(
+        r#"{"type":"fast_path_ready","slot_id":"2-3","kind":"storage","session_token":"tok","data_port":32400,"volume_name":"Ventoy"}"#,
+    )
+    .expect("parse storage FastPathReady");
+    assert!(matches!(
+        storage_fp,
+        ControlResponse::FastPathReady {
+            kind: FastPathKind::Storage,
+            volume_name: Some(ref v),
+            ..
+        } if v == "Ventoy"
+    ));
 }

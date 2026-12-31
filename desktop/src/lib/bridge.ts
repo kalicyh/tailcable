@@ -56,6 +56,7 @@ export interface TailCableBridge {
   down(): Promise<void>;
   spawnDaemon(cfg: NodeStartConfig): Promise<{ pid?: number | null; binary: string }>;
   openExternalUrl(url: string): Promise<void>;
+  openStorageMount?(pathOrUrl: string): Promise<void>;
   subscribeDaemonEvents(handlers: DaemonEventHandlers): Promise<() => void>;
   // LAN auto-discovery & 1-click / 6-digit PIN pairing
   lanDiscover?(): Promise<LanDiscoverPayload>;
@@ -160,6 +161,14 @@ export class TauriTailCableBridge implements TailCableBridge {
       throw new Error("Only http:// and https:// URLs are allowed");
     }
     await invoke("open_external_url", { url: url.trim() });
+  }
+
+  async openStorageMount(pathOrUrl: string): Promise<void> {
+    const trimmed = pathOrUrl.trim();
+    if (!trimmed) {
+      throw new Error("Storage mount path or URL must not be empty");
+    }
+    await invoke("open_storage_mount", { pathOrUrl: trimmed });
   }
 
   async subscribeDaemonEvents(handlers: DaemonEventHandlers): Promise<() => void> {

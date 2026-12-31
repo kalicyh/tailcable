@@ -88,6 +88,8 @@ pub struct AcquireLeaseOutcome {
     pub device: Option<UsbDeviceSummary>,
     pub session_token: Option<String>,
     pub data_port: u16,
+    pub preferred_fast_path: Option<FastPathKind>,
+    pub storage_volume_name: Option<String>,
 }
 
 /// Successful fast-path request grant returned to the Control Plane RPC handler.
@@ -97,6 +99,7 @@ pub struct FastPathOutcome {
     pub kind: FastPathKind,
     pub session_token: String,
     pub data_port: u16,
+    pub volume_name: Option<String>,
 }
 
 /// Verified and consumed one-time data stream session token.
@@ -145,6 +148,8 @@ struct ManagedSlot {
     policy: AccessPolicy,
     state: SlotLifecycleState,
     present_device: Option<PresentUsbDevice>,
+    preferred_fast_path: Option<FastPathKind>,
+    storage_volume_name: Option<String>,
     leases: Vec<ActiveLease>,
     reenum_started_at: Option<Instant>,
 }
@@ -242,6 +247,9 @@ impl PortStickyLeaseManager {
             busid: slot.present_device.as_ref().map(|d| d.busid.clone()),
             current_device: slot.present_device.as_ref().map(|d| d.summary.clone()),
             active_lease_holder: slot.leases.first().map(|l| l.holder.hostname.clone()),
+            host_os: Some(std::env::consts::OS.to_string()),
+            preferred_fast_path: slot.preferred_fast_path,
+            storage_volume_name: slot.storage_volume_name.clone(),
         }
     }
 
@@ -300,6 +308,8 @@ impl PortStickyLeaseManager {
                 policy: policy.clone(),
                 state: SlotLifecycleState::SharedAvailable,
                 present_device: None,
+                preferred_fast_path: None,
+                storage_volume_name: None,
                 leases: Vec::new(),
                 reenum_started_at: None,
             });
@@ -458,6 +468,8 @@ impl PortStickyLeaseManager {
         };
 
         let present_snapshot = slot.present_device.clone();
+        let preferred_fast_path = slot.preferred_fast_path;
+        let storage_volume_name = slot.storage_volume_name.clone();
         slot.state = if present_snapshot.is_some() {
             slot.reenum_started_at = None;
             SlotLifecycleState::Attached
@@ -496,6 +508,8 @@ impl PortStickyLeaseManager {
             device,
             session_token,
             data_port: self.config.data_port,
+            preferred_fast_path,
+            storage_volume_name,
         })
     }
 
@@ -668,6 +682,11 @@ impl PortStickyLeaseManager {
                 format!("no USB device is currently present in slot '{slot_id}'"),
             ));
         };
+        let volume_name = if kind == FastPathKind::Storage {
+            slot.storage_volume_name.clone()
+        } else {
+            None
+        };
 
         let session_token =
             self.issue_token_locked(&mut state, &lease, slot_id, &present.busid, Some(kind), now);
@@ -677,6 +696,7 @@ impl PortStickyLeaseManager {
             kind,
             session_token,
             data_port: self.config.data_port,
+            volume_name,
         })
     }
 
@@ -684,13 +704,40 @@ impl PortStickyLeaseManager {
     /// via `PhysicalSlotId::matches_port` (or `DeviceMatch`), transitioning leased slots back
     /// to `Attached`, and pushing `HostPushEvent::SlotDeviceReady` with fresh one-time tokens.
     pub fn on_device_arrived(&self, device: PresentUsbDevice) -> Vec<LeaseNotification> {
-        self.on_device_arrived_at(device, Instant::now())
+        self.on_device_arrived_with_fast_path_at(device, None, None, Instant::now())
+    }
+
+    /// Handles a USB hotplug arrival event with optional host-recommended fast-path hints
+    /// (such as [`FastPathKind::Storage`] and its volume name on macOS Mass Storage devices).
+    pub fn on_device_arrived_with_fast_path(
+        &self,
+        device: PresentUsbDevice,
+        preferred_fast_path: Option<FastPathKind>,
+        storage_volume_name: Option<String>,
+    ) -> Vec<LeaseNotification> {
+        self.on_device_arrived_with_fast_path_at(
+            device,
+            preferred_fast_path,
+            storage_volume_name,
+            Instant::now(),
+        )
     }
 
     /// Deterministic clock variant of [`Self::on_device_arrived`].
     pub fn on_device_arrived_at(
         &self,
         device: PresentUsbDevice,
+        now: Instant,
+    ) -> Vec<LeaseNotification> {
+        self.on_device_arrived_with_fast_path_at(device, None, None, now)
+    }
+
+    /// Deterministic clock variant of [`Self::on_device_arrived_with_fast_path`].
+    pub fn on_device_arrived_with_fast_path_at(
+        &self,
+        device: PresentUsbDevice,
+        preferred_fast_path: Option<FastPathKind>,
+        storage_volume_name: Option<String>,
         now: Instant,
     ) -> Vec<LeaseNotification> {
         let notifications = {
@@ -715,6 +762,8 @@ impl PortStickyLeaseManager {
                         continue;
                     };
                     slot.present_device = Some(device.clone());
+                    slot.preferred_fast_path = preferred_fast_path;
+                    slot.storage_volume_name = storage_volume_name.clone();
                     if slot.leases.is_empty() {
                         slot.state = SlotLifecycleState::SharedAvailable;
                         slot.reenum_started_at = None;
@@ -744,6 +793,8 @@ impl PortStickyLeaseManager {
                             device: device.summary.clone(),
                             session_token,
                             data_port: self.config.data_port,
+                            preferred_fast_path,
+                            storage_volume_name: storage_volume_name.clone(),
                         },
                     });
                 }
@@ -800,6 +851,8 @@ impl PortStickyLeaseManager {
                 let Some(departed) = slot.present_device.take() else {
                     continue;
                 };
+                slot.preferred_fast_path = None;
+                slot.storage_volume_name = None;
                 let old_busid = Some(departed.busid);
                 if !slot.leases.is_empty() {
                     slot.state = SlotLifecycleState::Reenumerating;
