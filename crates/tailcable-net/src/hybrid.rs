@@ -813,17 +813,10 @@ mod tests {
         let ts_a = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("ts-a"));
         let ts_b = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("ts-b"));
 
-        let closed_control_port = {
-            let tmp = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind tmp");
-            tmp.local_addr().expect("addr").port()
-        };
-
         let lan_a = Arc::new(
             LanTransport::new(LanConfig {
                 bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                control_port: closed_control_port,
+                control_port: 0,
                 data_port: 0,
                 discovery_port: 0,
                 pair_port: 0,
@@ -831,6 +824,9 @@ mod tests {
             })
             .with_liveness_probe(false),
         );
+        // Probe timeout 4.5s ensures Windows loopback SYN retransmission (~2s) deterministically
+        // returns WSAECONNREFUSED (`ProbeOutcome::Refused`, < 1ms on macOS/Linux) on 1st probe
+        // since only `pair_port` is non-zero (`control_port == 0`).
         let lan_b = Arc::new(
             LanTransport::new(LanConfig {
                 bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -840,8 +836,8 @@ mod tests {
                 pair_port: 0,
                 enable_discovery: false,
             })
-            .with_liveness_probe_interval(Duration::from_millis(50))
-            .with_liveness_probe_timeout(Duration::from_millis(250)),
+            .with_liveness_probe(false)
+            .with_liveness_probe_timeout(Duration::from_millis(4500)),
         );
 
         let hybrid_a = HybridTransport::new(Arc::clone(&lan_a), Some(Arc::clone(&ts_a) as _));

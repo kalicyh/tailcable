@@ -4392,14 +4392,12 @@ mod tests {
         let dir = temp_state_dir("probe-refused");
         fs::create_dir_all(&dir).expect("mkdir");
 
-        // Reserve two closed ephemeral ports on loopback so TCP connect returns ConnectionRefused.
-        let (closed_ctrl, closed_pair) = {
+        // Reserve a single closed ephemeral port on loopback (`pair_port: 0` so Windows only
+        // probes 1 closed port, returning WSAECONNREFUSED in ~2s well inside the 4.5s timeout;
+        // macOS/Linux return ECONNREFUSED in < 1ms).
+        let closed_ctrl = {
             let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
-            let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
-            (
-                l1.local_addr().expect("a1").port(),
-                l2.local_addr().expect("a2").port(),
-            )
+            l1.local_addr().expect("a1").port()
         };
 
         let persisted = vec![StoredLanPeer {
@@ -4409,7 +4407,7 @@ mod tests {
             last_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             control_port: closed_ctrl,
             data_port: 32400,
-            pair_port: closed_pair,
+            pair_port: 0,
             shared_secret_hex: encode_hex(&[0x33u8; 32]),
             paired_at_unix_ms: unix_ms_now(),
         }];
@@ -4428,13 +4426,19 @@ mod tests {
             enable_discovery: false,
         })
         .with_liveness_probe(false)
-        .with_liveness_probe_timeout(Duration::from_millis(300));
+        .with_liveness_probe_timeout(Duration::from_millis(4500));
 
         lan.start(MeshConfig::new("mac-observer", &dir))
             .await
             .expect("start");
 
-        // Inject a fresh discovered entry (still well inside LAN_DISCOVERY_STALE_TTL = 5s).
+        // Mark peer previously reachable AND inject a fresh discovered entry (well inside
+        // LAN_DISCOVERY_STALE_TTL = 5s) so ONLY real `ProbeOutcome::Refused` (not never-online
+        // fallback or timeout hysteresis) can flip it offline on Probe #1.
+        {
+            let mut guard = lock_unpoison(&lan.state);
+            guard.mark_peer_reachable("lan-dead-win", Some(1.0), Instant::now());
+        }
         lan.record_discovered_for_test(LanDiscoveredPeer {
             node_id: "lan-dead-win".into(),
             hostname: "KALI".into(),
@@ -4442,14 +4446,14 @@ mod tests {
             lan_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             control_port: closed_ctrl,
             data_port: 32400,
-            pair_port: closed_pair,
+            pair_port: 0,
             paired: true,
             last_seen_ms: unix_ms_now(),
         });
         assert!(lan.peers().await.expect("peers before")[0].online);
 
-        // Probe sees ConnectionRefused on both ports -> MUST immediately evict cached discovery
-        // and flip peer offline without waiting for LAN_DISCOVERY_STALE_TTL!
+        // Probe sees ConnectionRefused -> MUST immediately evict cached discovery
+        // and flip peer offline on the 1st probe without waiting for LAN_DISCOVERY_STALE_TTL!
         lan.probe_paired_peers_now().await;
         let peers_after = lan.peers().await.expect("peers after");
         assert_eq!(peers_after.len(), 1);
@@ -4636,8 +4640,10 @@ mod tests {
     #[tokio::test]
     async fn lan_liveness_hysteresis_absorbs_single_transient_timeout_while_refused_and_startup_remain_instant(
     ) {
-        let dir = temp_state_dir("hysteresis");
-        fs::create_dir_all(&dir).expect("mkdir");
+        let dir = temp_state_dir("hysteresis-hang");
+        let dir_refused = temp_state_dir("hysteresis-refused");
+        fs::create_dir_all(&dir).expect("mkdir hang");
+        fs::create_dir_all(&dir_refused).expect("mkdir refused");
 
         // Silent-hang TCP listener produces deterministic `ProbeOutcome::Unreachable` (timeout).
         let hang_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hang");
@@ -4649,17 +4655,7 @@ mod tests {
             }
         });
 
-        // Closed TCP ports produce deterministic `ProbeOutcome::Refused` (TCP RST).
-        let (closed_ctrl, closed_pair) = {
-            let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
-            let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
-            (
-                l1.local_addr().expect("a1").port(),
-                l2.local_addr().expect("a2").port(),
-            )
-        };
-
-        let persisted = vec![
+        let persisted_hang = vec![
             StoredLanPeer {
                 node_id: "lan-hang-startup".into(),
                 hostname: "Startup-Offline".into(),
@@ -4682,23 +4678,12 @@ mod tests {
                 shared_secret_hex: encode_hex(&[0x52u8; 32]),
                 paired_at_unix_ms: unix_ms_now(),
             },
-            StoredLanPeer {
-                node_id: "lan-refused-online".into(),
-                hostname: "Online-Refused".into(),
-                os: "windows".into(),
-                last_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                control_port: closed_ctrl,
-                data_port: 32400,
-                pair_port: closed_pair,
-                shared_secret_hex: encode_hex(&[0x53u8; 32]),
-                paired_at_unix_ms: unix_ms_now(),
-            },
         ];
         fs::write(
             dir.join("lan_peers.json"),
-            serde_json::to_vec_pretty(&persisted).expect("write"),
+            serde_json::to_vec_pretty(&persisted_hang).expect("write hang"),
         )
-        .expect("write peers");
+        .expect("write hang peers");
 
         let lan = LanTransport::new(LanConfig {
             bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -4713,10 +4698,10 @@ mod tests {
 
         lan.start(MeshConfig::new("mac-hyst", &dir))
             .await
-            .expect("start");
+            .expect("start hang");
 
-        // Mark `lan-hang-online` and `lan-refused-online` as already-online via beacons;
-        // leave `lan-hang-startup` never-online (simulating startup probe of offline peer).
+        // Mark `lan-hang-online` as already-online via beacon; leave `lan-hang-startup`
+        // never-online (simulating startup probe of an offline peer).
         {
             let mut guard = lock_unpoison(&lan.state);
             let now = Instant::now();
@@ -4735,29 +4720,8 @@ mod tests {
                 "self-node",
                 now,
             );
-            guard.ingest_beacon(
-                LanBeacon {
-                    magic: LAN_BEACON_MAGIC.into(),
-                    node_id: "lan-refused-online".into(),
-                    hostname: "Online-Refused".into(),
-                    os: "windows".into(),
-                    control_port: closed_ctrl,
-                    data_port: 32400,
-                    pair_port: closed_pair,
-                    goodbye: false,
-                },
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                "self-node",
-                now,
-            );
         }
 
-        // Probe #1:
-        // - `lan-hang-startup` (never online) -> offline on 1st probe!
-        // - `lan-hang-online` (was online) -> absorbs 1st transient timeout and STAYS online!
-        // - `lan-refused-online` (was online, TCP RST) -> offline IMMEDIATELY on 1st probe!
-        lan.probe_paired_peers_now().await;
-        let peers_1 = lan.peers().await.expect("peers 1");
         let is_online = |peers: &[MeshPeer], id: &str| {
             peers
                 .iter()
@@ -4765,6 +4729,12 @@ mod tests {
                 .expect("peer present")
                 .online
         };
+
+        // Probe #1 (hang transport, fast 120ms timeout):
+        // - `lan-hang-startup` (never online) -> offline on 1st probe!
+        // - `lan-hang-online` (was online) -> absorbs 1st transient timeout and STAYS online!
+        lan.probe_paired_peers_now().await;
+        let peers_1 = lan.peers().await.expect("peers 1");
         assert!(
             !is_online(&peers_1, "lan-hang-startup"),
             "startup never-online peer must be offline on 1st timeout"
@@ -4772,10 +4742,6 @@ mod tests {
         assert!(
             is_online(&peers_1, "lan-hang-online"),
             "already-online peer must survive 1st transient timeout"
-        );
-        assert!(
-            !is_online(&peers_1, "lan-refused-online"),
-            "Refused (TCP RST) must mark peer offline on 1st probe"
         );
 
         // Probe #2: 2nd consecutive Unreachable timeout flips `lan-hang-online` offline cleanly!
@@ -4788,7 +4754,77 @@ mod tests {
         assert!(lan.discovered_peers().is_empty());
 
         hang_task.abort();
-        lan.shutdown().await.expect("shutdown");
+        lan.shutdown().await.expect("shutdown hang");
+
+        // Sub-step 2: Dedicated single-port Refused transport with 4.5s timeout so Windows
+        // loopback SYN retransmission (~2s) deterministically yields real WSAECONNREFUSED
+        // (`ProbeOutcome::Refused`, < 1ms on macOS/Linux) -> offline IMMEDIATELY on 1st probe!
+        let closed_ctrl = {
+            let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+            l1.local_addr().expect("a1").port()
+        };
+        let persisted_refused = vec![StoredLanPeer {
+            node_id: "lan-refused-online".into(),
+            hostname: "Online-Refused".into(),
+            os: "windows".into(),
+            last_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: closed_ctrl,
+            data_port: 32400,
+            pair_port: 0,
+            shared_secret_hex: encode_hex(&[0x53u8; 32]),
+            paired_at_unix_ms: unix_ms_now(),
+        }];
+        fs::write(
+            dir_refused.join("lan_peers.json"),
+            serde_json::to_vec_pretty(&persisted_refused).expect("write refused"),
+        )
+        .expect("write refused peers");
+
+        let lan_refused = LanTransport::new(LanConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: 0,
+            data_port: 0,
+            discovery_port: 0,
+            pair_port: 0,
+            enable_discovery: false,
+        })
+        .with_liveness_probe(false)
+        .with_liveness_probe_timeout(Duration::from_millis(4500));
+
+        lan_refused
+            .start(MeshConfig::new("mac-hyst-refused", &dir_refused))
+            .await
+            .expect("start refused");
+        {
+            let mut guard = lock_unpoison(&lan_refused.state);
+            guard.mark_peer_reachable("lan-refused-online", Some(1.0), Instant::now());
+        }
+        lan_refused.record_discovered_for_test(LanDiscoveredPeer {
+            node_id: "lan-refused-online".into(),
+            hostname: "Online-Refused".into(),
+            os: "windows".into(),
+            lan_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: closed_ctrl,
+            data_port: 32400,
+            pair_port: 0,
+            paired: true,
+            last_seen_ms: unix_ms_now(),
+        });
+        assert!(is_online(
+            &lan_refused.peers().await.expect("refused before"),
+            "lan-refused-online"
+        ));
+
+        lan_refused.probe_paired_peers_now().await;
+        let peers_refused = lan_refused.peers().await.expect("refused after");
+        assert!(
+            !is_online(&peers_refused, "lan-refused-online"),
+            "Refused (TCP RST) must mark peer offline on 1st probe"
+        );
+        assert!(lan_refused.discovered_peers().is_empty());
+
+        lan_refused.shutdown().await.expect("shutdown refused");
         let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_refused);
     }
 }
