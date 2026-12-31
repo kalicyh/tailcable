@@ -22,7 +22,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: meta
@@ -47,6 +47,7 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
           update: true
           install: >-
             mingw-w64-x86_64-gcc
@@ -68,7 +69,7 @@ jobs:
           "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C link-arg=-static-libgcc -C link-arg=-Wl,-Bstatic -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: crates/tailcable-net-tsnet/go/go.mod
           cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
@@ -79,12 +80,12 @@ jobs:
           targets: x86_64-pc-windows-msvc, x86_64-pc-windows-gnu
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -239,7 +240,7 @@ jobs:
           Get-Content "dist\SHA256SUMS-windows.txt"
 
       - name: Upload Windows Release Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-windows-x86_64
           path: |
@@ -252,7 +253,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Resolve release tag
         id: meta
@@ -268,7 +269,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: crates/tailcable-net-tsnet/go/go.mod
           cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
@@ -277,12 +278,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -335,7 +336,7 @@ jobs:
           ls -lh "$ZIP"
 
       - name: Upload macOS Release Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-macos-arm64
           path: |
@@ -349,13 +350,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download Windows release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-windows-x86_64
           path: dist
 
       - name: Download macOS release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-macos-arm64
           path: dist
@@ -369,7 +370,7 @@ jobs:
           ls -lh
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.build-windows-x86_64.outputs.tag }}
           name: TailCable ${{ needs.build-windows-x86_64.outputs.tag }}
@@ -379,16 +380,19 @@ jobs:
           body: |
             ## TailCable ${{ needs.build-windows-x86_64.outputs.tag }}
 
-            Cross-platform USB-over-LAN & USB-over-Tailscale built in Rust with a native Tauri v2 Spatial Hardware UI, zero-login 1-click LAN pairing, embedded `tsnet`, Zero-VM Native ADB Fast-Path, and an all-in-one bundled macOS ARM64 flashing Micro-VM.
+            Cross-platform USB-over-LAN & USB-over-Tailscale built in Rust with a native Tauri v2 Spatial Hardware UI, zero-login 1-click LAN pairing, embedded `tsnet`, macOS USB Mass Storage File-Level Fast-Path, Zero-VM Native ADB Fast-Path, and an all-in-one bundled macOS ARM64 flashing Micro-VM.
 
-            ### macOS Apple Silicon (`tailcable-${{ needs.build-windows-x86_64.outputs.tag }}-macos-arm64.zip`)
-            - **`TailCable.app`**: All-in-one native macOS frosted-glass Desktop App bundling `tailcable` CLI **and** an offline ARM64 Linux 6.12 `vfkit` Micro-VM (`vhci-hcd`, `adb`, `fastboot`, `dfu-util`, `usbip`) — **zero Docker and zero Homebrew required**.
+            ### Highlights
+            - **macOS USB Mass Storage File-Level Fast-Path**: Share USB flash drives and external drives from macOS hosts via a built-in RFC 4918 streaming WebDAV fast-path with automatic read/write mounting directly into Finder, Windows Explorer, and Linux file managers — no kext or VM required.
+            - **Cross-Platform Support Matrix UI**: Redesigned Matrix-First Support Matrix modal clearly mapping device capabilities across macOS, Windows, and Linux with quiet, collapsible local runtime diagnostics.
+            - **Auto-Start Node on Launch**: Local TailCable nodes now start automatically on app launch by default (configurable in Advanced Settings) for instant drag-and-drop pairing.
             - **Zero-VM Native ADB Fast-Path**: Dragging an Android `[ADB]` phone directly exposes `127.0.0.1:15555` and auto-registers with local ADB (`127.0.0.1:5037`) with zero VM overhead.
 
+            ### macOS Apple Silicon (`tailcable-${{ needs.build-windows-x86_64.outputs.tag }}-macos-arm64.zip`)
+            - **`TailCable.app`**: All-in-one signed native macOS Desktop App bundling the `tailcable` CLI **and** an offline ARM64 Linux 6.12 `vfkit` Micro-VM (`vhci-hcd`, `adb`, `fastboot`, `dfu-util`, `usbip`) — **zero Docker and zero Homebrew required**.
+
             ### Windows x86_64 (`tailcable-${{ needs.build-windows-x86_64.outputs.tag }}-windows-x86_64.zip`)
-            - **`TailCable.exe`**: Native Tauri v2 Desktop GUI (auto-discovers sibling `tailcable.exe`).
-            - **`tailcable.exe`**: Standalone single-file CLI (statically linked with embedded Tailscale `tsnet`, zero MinGW/Go runtime DLL dependencies).
-            - **`WINDOWS_QUICKSTART.txt`** & **`README.md`**: Quickstart & Windows driver guide (`usbip-win2` UDE client / optional `usbipd-win` host).
+            - **Standalone Portable Bundle**: Self-contained zip with **`TailCable.exe`** (native Tauri v2 Desktop GUI, auto-discovers sibling `tailcable.exe`), **`tailcable.exe`** (statically linked single-file CLI with embedded Tailscale `tsnet` and zero MinGW/Go runtime DLL dependencies), **`WINDOWS_QUICKSTART.txt`**, and **`README.md`** (`usbip-win2` UDE client / optional `usbipd-win` host).
           files: |
             dist/tailcable-*-windows-x86_64.zip
             dist/tailcable-*-macos-arm64.zip
