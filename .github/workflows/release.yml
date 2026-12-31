@@ -313,7 +313,9 @@ jobs:
 
       - name: Verify TailCable.app Entitlements, Signature & Isolated Doctor
         run: |
-          APP="desktop/src-tauri/target/release/bundle/macos/TailCable.app"
+          APP="$PWD/desktop/src-tauri/target/release/bundle/macos/TailCable.app"
+          test -d "$APP"
+          test -x "$APP/Contents/Resources/bin/tailcable"
           codesign -d --entitlements - --xml "$APP/Contents/Resources/vm/vfkit" | grep -q "com.apple.security.virtualization"
           codesign --verify --deep --strict --verbose=2 "$APP"
           TMP_HOME="$(mktemp -d)"
