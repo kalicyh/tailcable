@@ -20,9 +20,9 @@ use crate::nusb_topo::NusbTopologyProvider;
 use crate::windows_driver::{
     build_usbip_win2_attach_args, build_usbip_win2_detach_args, build_usbip_win2_port_args,
     build_usbipd_bind_args, build_usbipd_state_args, build_usbipd_unbind_args,
-    evaluate_usbip_win2_service_check, evaluate_usbipd_win_check, find_windows_companion_ports,
-    parse_usbip_win2_attach_output, parse_usbip_win2_port_output, parse_usbipd_state_json,
-    UsbipdDeviceState, USBIPD_WIN_DEFAULT_PATHS, USBIP_WIN2_DEFAULT_PATHS,
+    evaluate_usbip_win2_service_check, evaluate_usbipd_win_check, evaluate_winusb_host_check,
+    find_windows_companion_ports, parse_usbip_win2_attach_output, parse_usbip_win2_port_output,
+    parse_usbipd_state_json, UsbipdDeviceState, USBIPD_WIN_DEFAULT_PATHS, USBIP_WIN2_DEFAULT_PATHS,
     USBIP_WIN2_INSTALL_GUIDE,
 };
 use crate::{
@@ -305,24 +305,20 @@ impl HostCaptureAdapter for WindowsUsbipdHostAdapter {
 // Windows Doctor Checks
 // ============================================================================
 
-struct WindowsUsbipWin2DoctorCheck;
+struct WindowsWinUsbDoctorCheck;
 
-impl DoctorCheck for WindowsUsbipWin2DoctorCheck {
+impl DoctorCheck for WindowsWinUsbDoctorCheck {
     fn name(&self) -> &'static str {
-        "windows.usbip_win2"
+        "windows.host.winusb"
     }
 
     fn check(&self) -> DoctorReport {
-        let usbip_exe_found = find_executable("usbip.exe", USBIP_WIN2_DEFAULT_PATHS).is_some();
-        let sc = Command::new("sc.exe")
-            .args(["query", "usbip2_ude"])
-            .output();
-        match sc {
-            Ok(out) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                evaluate_usbip_win2_service_check(out.status.success(), &stdout, usbip_exe_found)
+        match NusbTopologyProvider::enumerate_devices() {
+            Ok(devs) => evaluate_winusb_host_check(Ok(devs.len())),
+            Err(err) => {
+                let msg = err.to_string();
+                evaluate_winusb_host_check(Err(&msg))
             }
-            Err(_) => evaluate_usbip_win2_service_check(false, "", usbip_exe_found),
         }
     }
 }
@@ -331,7 +327,7 @@ struct WindowsUsbipdDoctorCheck;
 
 impl DoctorCheck for WindowsUsbipdDoctorCheck {
     fn name(&self) -> &'static str {
-        "windows.usbipd_win"
+        "windows.host.usbipd_win"
     }
 
     fn check(&self) -> DoctorReport {
@@ -349,10 +345,33 @@ impl DoctorCheck for WindowsUsbipdDoctorCheck {
     }
 }
 
+struct WindowsUsbipWin2DoctorCheck;
+
+impl DoctorCheck for WindowsUsbipWin2DoctorCheck {
+    fn name(&self) -> &'static str {
+        "windows.client.usbip_win2"
+    }
+
+    fn check(&self) -> DoctorReport {
+        let usbip_exe_found = find_executable("usbip.exe", USBIP_WIN2_DEFAULT_PATHS).is_some();
+        let sc = Command::new("sc.exe")
+            .args(["query", "usbip2_ude"])
+            .output();
+        match sc {
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                evaluate_usbip_win2_service_check(out.status.success(), &stdout, usbip_exe_found)
+            }
+            Err(_) => evaluate_usbip_win2_service_check(false, "", usbip_exe_found),
+        }
+    }
+}
+
 /// Returns all Windows-specific [`DoctorCheck`] instances.
 pub fn doctor_checks() -> Vec<Box<dyn DoctorCheck>> {
     vec![
-        Box::new(WindowsUsbipWin2DoctorCheck),
+        Box::new(WindowsWinUsbDoctorCheck),
         Box::new(WindowsUsbipdDoctorCheck),
+        Box::new(WindowsUsbipWin2DoctorCheck),
     ]
 }

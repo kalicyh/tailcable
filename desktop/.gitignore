@@ -1,0 +1,15 @@
+# Dependencies & Vite outputs
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/bin/
+src-tauri/resources/scripts/
+src-tauri/resources/vm/
+src-tauri/binaries/
+*.log
+.DS_Store

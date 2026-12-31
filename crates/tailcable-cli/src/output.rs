@@ -1,11 +1,17 @@
 //! Human-readable and `--json` output formatters for `tailcable-cli`.
 
+use std::fmt::Write as _;
+use std::net::IpAddr;
+
 use anyhow::Result;
 use serde::Serialize;
-use tailcable_daemon::{LocalAttachmentInfo, LocalUsbDeviceInfo};
+use tailcable_daemon::{
+    LanDiscoveredPeer, LanPairingCode, LocalAttachmentInfo, LocalUsbDeviceInfo,
+    OutgoingLanPairInfo, PairedLanPeer, PendingLanPairRequest,
+};
 use tailcable_net::{LinkPath, MeshPeer, MeshStatus};
 use tailcable_proto::{InferredDeviceMode, ShareMode, SharedSlotInfo, SlotState};
-use tailcable_sys::{DoctorReport, DoctorStatus};
+use tailcable_sys::{DoctorReport, DoctorRole, DoctorStatus};
 
 /// Prints `value` as pretty JSON.
 pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
@@ -16,6 +22,7 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<()> {
 /// Formats a [`LinkPath`] for human-readable terminal display.
 pub fn format_link_path(path: Option<&LinkPath>) -> String {
     match path {
+        Some(LinkPath::LanDirect(addr)) => format!("LAN Direct ({addr})"),
         Some(LinkPath::Direct(addr)) => format!("Direct P2P ({addr})"),
         Some(LinkPath::DerpRelay { region }) => format!("DERP Relay ({region})"),
         None => "Unknown".to_string(),
@@ -81,10 +88,19 @@ pub fn print_status_human(
         println!("Auth Required : {auth_url}");
     }
 
-    let direct_count = mesh
+    let lan_count = mesh
         .peers
         .iter()
-        .filter(|p| p.link_path.as_ref().is_some_and(LinkPath::is_direct))
+        .filter(|p| p.link_path.as_ref().is_some_and(LinkPath::is_lan_direct))
+        .count();
+    let p2p_count = mesh
+        .peers
+        .iter()
+        .filter(|p| {
+            p.link_path
+                .as_ref()
+                .is_some_and(|l| l.is_direct() && !l.is_lan_direct())
+        })
         .count();
     let derp_count = mesh
         .peers
@@ -93,10 +109,11 @@ pub fn print_status_human(
         .count();
     let online_count = mesh.peers.iter().filter(|p| p.online).count();
     println!(
-        "Peers         : {} online / {} total (Direct P2P: {}, DERP Relay: {})",
+        "Peers         : {} online / {} total (LAN Direct: {}, Direct P2P: {}, DERP Relay: {})",
         online_count,
         mesh.peers.len(),
-        direct_count,
+        lan_count,
+        p2p_count,
         derp_count
     );
 
@@ -272,23 +289,209 @@ pub fn print_local_devices_human(devices: &[LocalUsbDeviceInfo], from_daemon: bo
     }
 }
 
-/// Prints `tailcable doctor` diagnostic checks with actionable remediation hints.
-pub fn print_doctor_human(reports: &[DoctorReport]) {
-    println!(
+/// Formats `tailcable doctor` diagnostic checks grouped by role
+/// (`Host Share (A -> B)`, `Client Receive (B <- A)`, and `Common` when present).
+pub fn format_doctor_human(reports: &[DoctorReport]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
         "TailCable Environment Doctor ({} / {})",
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    println!("------------------------------------------");
-    for r in reports {
-        let badge = match r.status {
-            DoctorStatus::Ok => "[OK]  ",
-            DoctorStatus::Warn => "[WARN]",
-            DoctorStatus::Fail => "[FAIL]",
-        };
-        println!("{badge} {} — {}", r.name, r.summary);
-        if let Some(hint) = &r.remediation {
-            println!("       Fix: {hint}");
+    let _ = writeln!(out, "==========================================");
+
+    let sections: [(&str, DoctorRole, bool); 3] = [
+        (
+            "Host Share (A -> B) — sharing this computer's USB devices out",
+            DoctorRole::HostShare,
+            true,
+        ),
+        (
+            "Client Receive (B <- A) — attaching & flashing remote USB devices here",
+            DoctorRole::ClientReceive,
+            true,
+        ),
+        ("Common", DoctorRole::Common, false),
+    ];
+
+    for (title, role, always_show) in sections {
+        let items: Vec<&DoctorReport> = reports.iter().filter(|r| r.role == role).collect();
+        if items.is_empty() && !always_show {
+            continue;
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "{title}");
+        if items.is_empty() {
+            let _ = writeln!(out, "  (none)");
+            continue;
+        }
+        for r in items {
+            let badge = match r.status {
+                DoctorStatus::Ok => "[OK]  ",
+                DoctorStatus::Warn => "[WARN]",
+                DoctorStatus::Fail => "[FAIL]",
+            };
+            let opt_suffix = if r.optional { " (optional)" } else { "" };
+            let _ = writeln!(out, "  {badge} {}{} — {}", r.name, opt_suffix, r.summary);
+            if let Some(hint) = &r.remediation {
+                let _ = writeln!(out, "         Fix: {hint}");
+            }
         }
     }
+
+    out
+}
+
+/// Formats a 6-digit PIN/SAS code with a middle space (e.g. `"482917"` -> `"482 917"`).
+pub fn format_six_digit_code(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_digit()) {
+        format!("{} {}", &trimmed[..3], &trimmed[3..])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Prints `tailcable lan discover` output in human-readable form.
+pub fn print_lan_discover_human(
+    peers: &[LanDiscoveredPeer],
+    local_ips: &[IpAddr],
+    pair_port: u16,
+    pending_requests: &[PendingLanPairRequest],
+    paired_peers: &[PairedLanPeer],
+) {
+    let ips = if local_ips.is_empty() {
+        "<none>".to_string()
+    } else {
+        local_ips
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("TailCable LAN Discovery");
+    println!("-----------------------");
+    println!("Local LAN IP(s) : {ips} (pair port :{pair_port})");
+
+    println!();
+    println!("Nearby LAN Computers ({}):", peers.len());
+    if peers.is_empty() {
+        println!("  (none discovered yet)");
+    } else {
+        println!(
+            "  {:<22} {:<10} {:<22} {:<10} NODE ID",
+            "HOSTNAME", "OS", "ADDRESS", "STATUS"
+        );
+        for p in peers {
+            let status = if p.paired { "paired" } else { "unpaired" };
+            let addr = format!("{}:{}", p.lan_ip, p.pair_port);
+            println!(
+                "  {:<22} {:<10} {:<22} {:<10} {}",
+                p.hostname, p.os, addr, status, p.node_id
+            );
+        }
+    }
+
+    if !pending_requests.is_empty() {
+        println!();
+        println!(
+            "Pending Incoming Pair Requests ({}):",
+            pending_requests.len()
+        );
+        for req in pending_requests {
+            println!(
+                "  - {} ({}, {}) — confirm code: {} [request_id: {}]",
+                req.hostname,
+                req.remote_ip,
+                req.os,
+                format_six_digit_code(&req.confirm_code),
+                req.request_id
+            );
+            println!(
+                "    Approve: `tailcable lan approve {}` | Reject: `tailcable lan reject {}`",
+                req.request_id, req.request_id
+            );
+        }
+    }
+
+    println!();
+    println!("Paired LAN Peers ({}):", paired_peers.len());
+    if paired_peers.is_empty() {
+        println!("  (none)");
+    } else {
+        for peer in paired_peers {
+            println!(
+                "  - {} ({}, {}) [node_id: {}]",
+                peer.hostname, peer.last_ip, peer.os, peer.node_id
+            );
+        }
+    }
+}
+
+/// Prints `tailcable lan pending` output in human-readable form.
+pub fn print_lan_pending_human(
+    requests: &[PendingLanPairRequest],
+    outgoing: Option<&OutgoingLanPairInfo>,
+) {
+    println!("Pending Incoming Pair Requests ({}):", requests.len());
+    if requests.is_empty() {
+        println!("  (none)");
+    } else {
+        for req in requests {
+            println!(
+                "  - {} ({}, {}) — confirm code: {} [request_id: {}]",
+                req.hostname,
+                req.remote_ip,
+                req.os,
+                format_six_digit_code(&req.confirm_code),
+                req.request_id
+            );
+        }
+    }
+
+    if let Some(out) = outgoing {
+        println!();
+        println!(
+            "Active Outgoing Pair Request -> {} ({}): confirm code {}",
+            out.remote_hostname,
+            out.target,
+            format_six_digit_code(&out.confirm_code)
+        );
+    }
+}
+
+/// Prints `tailcable lan code` output in human-readable form.
+pub fn print_lan_code_human(code: &LanPairingCode) {
+    let ips = if code.lan_ips.is_empty() {
+        "<local-ip>".to_string()
+    } else {
+        code.lan_ips
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("LAN Pairing PIN (valid for 5 minutes):");
+    println!("  PIN       : {}", format_six_digit_code(&code.code));
+    println!("  Address   : {ips} (port :{})", code.pair_port);
+    if let Some(first_ip) = code.lan_ips.first() {
+        println!(
+            "  On peer   : tailcable lan pair {}:{} --code {}",
+            first_ip, code.pair_port, code.code
+        );
+    }
+}
+
+/// Prints paired LAN peer confirmation in human-readable form.
+pub fn print_lan_paired_human(peer: &PairedLanPeer) {
+    println!(
+        "Paired with LAN computer '{}' ({}, {}) [node_id: {}]",
+        peer.hostname, peer.last_ip, peer.os, peer.node_id
+    );
+}
+
+/// Prints `tailcable doctor` diagnostic checks with role sections and remediation hints.
+pub fn print_doctor_human(reports: &[DoctorReport]) {
+    print!("{}", format_doctor_human(reports));
 }

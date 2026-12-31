@@ -285,6 +285,18 @@ pub trait HostCaptureAdapter: Send + Sync {
     async fn release_device(&self, busid: &str) -> Result<()>;
 }
 
+/// Functional role a [`DoctorReport`] diagnostic check applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorRole {
+    /// Host A: sharing this computer's local physical USB devices out.
+    HostShare,
+    /// Client B: attaching and flashing remote USB devices on this computer.
+    ClientReceive,
+    /// Shared environment prerequisites applying to both roles.
+    Common,
+}
+
 /// Severity level returned by a [`DoctorCheck`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -298,6 +310,8 @@ pub enum DoctorStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub name: String,
+    pub role: DoctorRole,
+    pub optional: bool,
     pub status: DoctorStatus,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -393,6 +407,40 @@ mod tests {
     }
 
     #[test]
+    fn doctor_role_and_report_json_schema() {
+        assert_eq!(
+            serde_json::to_string(&DoctorRole::HostShare).unwrap(),
+            "\"host_share\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DoctorRole::ClientReceive).unwrap(),
+            "\"client_receive\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DoctorRole::Common).unwrap(),
+            "\"common\""
+        );
+
+        let report = DoctorReport {
+            name: "macos.client.microvm_runtime".to_string(),
+            role: DoctorRole::ClientReceive,
+            optional: true,
+            status: DoctorStatus::Warn,
+            summary: "No Linux Micro-VM runtime detected".to_string(),
+            remediation: Some("brew install vfkit".to_string()),
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["name"], "macos.client.microvm_runtime");
+        assert_eq!(value["role"], "client_receive");
+        assert_eq!(value["optional"], true);
+        assert_eq!(value["status"], "warn");
+        assert_eq!(value["remediation"], "brew install vfkit");
+
+        let roundtrip: DoctorReport = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, report);
+    }
+
+    #[test]
     fn run_doctor_returns_platform_reports() {
         let reports = run_doctor();
         assert!(
@@ -403,5 +451,13 @@ mod tests {
             assert!(!report.name.is_empty());
             assert!(!report.summary.is_empty());
         }
+        assert!(
+            reports.iter().any(|r| r.role == DoctorRole::HostShare),
+            "doctor should include at least one HostShare check"
+        );
+        assert!(
+            reports.iter().any(|r| r.role == DoctorRole::ClientReceive),
+            "doctor should include at least one ClientReceive check"
+        );
     }
 }

@@ -8,10 +8,18 @@ description = "Embedded mesh transport abstraction and loopback mock implementat
 
 [dependencies]
 async-trait = { workspace = true }
+getrandom = { workspace = true }
+hmac = "0.12"
+if-addrs = "0.13"
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+subtle = "2.6"
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "net", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tracing = { workspace = true }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "io-util", "net", "time"] }

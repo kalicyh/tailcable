@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -6,7 +6,10 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use tailcable_net::{MeshPeer, MeshStatus};
+use tailcable_net::{
+    LanDiscoveredPeer, LanPairingCode, MeshPeer, MeshStatus, OutgoingLanPairInfo, PairedLanPeer,
+    PendingLanPairRequest,
+};
 use tailcable_proto::{
     AccessPolicy, PhysicalSlotId, ShareMode, SharedSlotInfo, SlotState, UsbDeviceSummary,
 };
@@ -107,6 +110,33 @@ pub enum IpcRequest {
     Detach {
         attachment_id: String,
     },
+    /// Returns nearby discovered LAN hosts, local LAN IPs, paired LAN peers, and pending confirmations.
+    LanDiscover,
+    /// Returns pending incoming 1-click LAN pairing requests and any active outgoing visual SAS code.
+    LanPendingPairs,
+    /// Initiates a 1-click LAN confirmation pairing request to `target` (hostname, IP, or `ip:port`).
+    LanRequestPair {
+        target: String,
+    },
+    /// Approves an incoming 1-click LAN pairing request by `request_id`.
+    LanApprovePair {
+        request_id: String,
+    },
+    /// Rejects an incoming 1-click LAN pairing request by `request_id`.
+    LanRejectPair {
+        request_id: String,
+    },
+    /// Generates a 6-digit PIN pairing code (headless CLI / server fallback).
+    LanGenerateCode,
+    /// Pairs with `target` using a 6-digit PIN code (headless CLI / server fallback).
+    LanPair {
+        target: String,
+        code: String,
+    },
+    /// Unpairs a previously paired LAN peer by `node_id`.
+    LanUnpair {
+        node_id: String,
+    },
     Shutdown,
 }
 
@@ -144,6 +174,30 @@ pub enum IpcResponse {
     },
     Detached {
         attachment_id: String,
+    },
+    LanDiscovered {
+        peers: Vec<LanDiscoveredPeer>,
+        local_ips: Vec<IpAddr>,
+        pair_port: u16,
+        #[serde(default)]
+        pending_requests: Vec<PendingLanPairRequest>,
+        #[serde(default)]
+        paired_peers: Vec<PairedLanPeer>,
+    },
+    LanPendingPairs {
+        requests: Vec<PendingLanPairRequest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outgoing: Option<OutgoingLanPairInfo>,
+    },
+    LanPairingCode(LanPairingCode),
+    LanPaired {
+        peer: PairedLanPeer,
+    },
+    LanPairRejected {
+        request_id: String,
+    },
+    LanUnpaired {
+        node_id: String,
     },
     ShuttingDown,
     Error {

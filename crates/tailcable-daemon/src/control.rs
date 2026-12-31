@@ -29,7 +29,7 @@ pub struct LinkAssessment {
 /// whether a pre-flash warning should be surfaced to the user.
 pub fn assess_link_quality(quality: &LinkQuality, warn_rtt_ms: f32) -> LinkAssessment {
     let (direct_p2p, peer_endpoint, derp_region) = match &quality.path {
-        LinkPath::Direct(addr) => (true, Some(addr.to_string()), None),
+        LinkPath::Direct(addr) | LinkPath::LanDirect(addr) => (true, Some(addr.to_string()), None),
         LinkPath::DerpRelay { region } => (false, None, Some(region.clone())),
     };
     let telemetry = LinkTelemetry {

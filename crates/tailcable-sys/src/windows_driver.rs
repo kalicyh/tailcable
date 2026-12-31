@@ -10,8 +10,8 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttachedPortInfo, DoctorReport, DoctorStatus, HubSpeed, PortAddress, Result, SysError,
-    UsbSpeed, VhciPortStatus,
+    AttachedPortInfo, DoctorReport, DoctorRole, DoctorStatus, HubSpeed, PortAddress, Result,
+    SysError, UsbSpeed, VhciPortStatus,
 };
 
 /// Official `winget` installation command for `usbipd-win` (Host A non-WinUSB helper).
@@ -487,6 +487,35 @@ pub fn find_windows_companion_ports(
 // 4. Windows Doctor Driver Detection Parsers
 // ============================================================================
 
+/// Evaluates Windows native WinUSB host enumeration readiness into a [`DoctorReport`].
+pub fn evaluate_winusb_host_check(
+    enumeration_result: std::result::Result<usize, &str>,
+) -> DoctorReport {
+    match enumeration_result {
+        Ok(device_count) => DoctorReport {
+            name: "windows.host.winusb".to_string(),
+            role: DoctorRole::HostShare,
+            optional: false,
+            status: DoctorStatus::Ok,
+            summary: format!(
+                "WinUSB native host sharing ready ({device_count} USB device(s) visible via nusb — zero extra drivers needed for WinUSB devices)"
+            ),
+            remediation: None,
+        },
+        Err(err) => DoctorReport {
+            name: "windows.host.winusb".to_string(),
+            role: DoctorRole::HostShare,
+            optional: false,
+            status: DoctorStatus::Fail,
+            summary: format!("WinUSB native USB enumeration failed: {err}"),
+            remediation: Some(
+                "Verify Windows USB device access permissions and WinUSB driver availability."
+                    .to_string(),
+            ),
+        },
+    }
+}
+
 /// Evaluates `sc query usbip2_ude` stdout/exit status into a [`DoctorReport`].
 pub fn evaluate_usbip_win2_service_check(
     sc_succeeded: bool,
@@ -498,7 +527,9 @@ pub fn evaluate_usbip_win2_service_check(
 
     if running && usbip_exe_found {
         DoctorReport {
-            name: "windows.usbip_win2".to_string(),
+            name: "windows.client.usbip_win2".to_string(),
+            role: DoctorRole::ClientReceive,
+            optional: false,
             status: DoctorStatus::Ok,
             summary: "usbip-win2 UDE driver (`usbip2_ude`) is RUNNING and `usbip.exe` is available"
                 .to_string(),
@@ -506,7 +537,9 @@ pub fn evaluate_usbip_win2_service_check(
         }
     } else if installed {
         DoctorReport {
-            name: "windows.usbip_win2".to_string(),
+            name: "windows.client.usbip_win2".to_string(),
+            role: DoctorRole::ClientReceive,
+            optional: false,
             status: DoctorStatus::Warn,
             summary: format!(
                 "usbip2_ude driver detected (running={running}, usbip.exe_found={usbip_exe_found})"
@@ -517,7 +550,9 @@ pub fn evaluate_usbip_win2_service_check(
         }
     } else {
         DoctorReport {
-            name: "windows.usbip_win2".to_string(),
+            name: "windows.client.usbip_win2".to_string(),
+            role: DoctorRole::ClientReceive,
+            optional: false,
             status: DoctorStatus::Fail,
             summary: "usbip-win2 UDE virtual USB client driver (`usbip2_ude`) not detected"
                 .to_string(),
@@ -530,15 +565,22 @@ pub fn evaluate_usbip_win2_service_check(
 pub fn evaluate_usbipd_win_check(usbipd_version: Option<&str>) -> DoctorReport {
     match usbipd_version {
         Some(ver) => DoctorReport {
-            name: "windows.usbipd_win".to_string(),
+            name: "windows.host.usbipd_win".to_string(),
+            role: DoctorRole::HostShare,
+            optional: true,
             status: DoctorStatus::Ok,
-            summary: format!("usbipd-win available ({})", ver.trim()),
+            summary: format!(
+                "usbipd-win available ({}) — ready for sharing non-WinUSB phones and vendor-driver boards",
+                ver.trim()
+            ),
             remediation: None,
         },
         None => DoctorReport {
-            name: "windows.usbipd_win".to_string(),
+            name: "windows.host.usbipd_win".to_string(),
+            role: DoctorRole::HostShare,
+            optional: true,
             status: DoctorStatus::Warn,
-            summary: "usbipd-win not installed (optional; needed only for sharing non-WinUSB vendor-driver devices on Windows host)".to_string(),
+            summary: "usbipd-win not installed (optional; needed only for sharing non-WinUSB phones/boards bound to vendor drivers)".to_string(),
             remediation: Some(format!("Install via winget: `{USBIPD_WIN_WINGET_CMD}`")),
         },
     }
@@ -703,18 +745,45 @@ GUID                                  DEVICE
 
     #[test]
     fn windows_doctor_evaluators() {
+        let winusb_ok = evaluate_winusb_host_check(Ok(3));
+        assert_eq!(winusb_ok.name, "windows.host.winusb");
+        assert_eq!(winusb_ok.role, DoctorRole::HostShare);
+        assert!(!winusb_ok.optional);
+        assert_eq!(winusb_ok.status, DoctorStatus::Ok);
+
+        let winusb_err = evaluate_winusb_host_check(Err("access denied"));
+        assert_eq!(winusb_err.name, "windows.host.winusb");
+        assert_eq!(winusb_err.role, DoctorRole::HostShare);
+        assert!(!winusb_err.optional);
+        assert_eq!(winusb_err.status, DoctorStatus::Fail);
+
         let ok = evaluate_usbip_win2_service_check(
             true,
             "SERVICE_NAME: usbip2_ude\n        STATE              : 4  RUNNING\n",
             true,
         );
+        assert_eq!(ok.name, "windows.client.usbip_win2");
+        assert_eq!(ok.role, DoctorRole::ClientReceive);
+        assert!(!ok.optional);
         assert_eq!(ok.status, DoctorStatus::Ok);
 
         let missing = evaluate_usbip_win2_service_check(false, "", false);
+        assert_eq!(missing.name, "windows.client.usbip_win2");
+        assert_eq!(missing.role, DoctorRole::ClientReceive);
+        assert!(!missing.optional);
         assert_eq!(missing.status, DoctorStatus::Fail);
         assert!(missing.remediation.unwrap().contains("usbip-win2"));
 
+        let present_usbipd = evaluate_usbipd_win_check(Some("4.3.0"));
+        assert_eq!(present_usbipd.name, "windows.host.usbipd_win");
+        assert_eq!(present_usbipd.role, DoctorRole::HostShare);
+        assert!(present_usbipd.optional);
+        assert_eq!(present_usbipd.status, DoctorStatus::Ok);
+
         let missing_usbipd = evaluate_usbipd_win_check(None);
+        assert_eq!(missing_usbipd.name, "windows.host.usbipd_win");
+        assert_eq!(missing_usbipd.role, DoctorRole::HostShare);
+        assert!(missing_usbipd.optional);
         assert_eq!(missing_usbipd.status, DoctorStatus::Warn);
         assert!(missing_usbipd.remediation.unwrap().contains("winget"));
     }

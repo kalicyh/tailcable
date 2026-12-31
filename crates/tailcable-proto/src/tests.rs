@@ -665,6 +665,7 @@ async fn data_stream_handshake_leaves_trailing_usbip_bytes_untouched() {
         .expect("read handshake");
     assert_eq!(decoded.session_token, "tok-abc-123");
     assert_eq!(decoded.busid, "1-3");
+    assert_eq!(decoded.fast_path, None);
 
     // Verify NOT A SINGLE BYTE of the raw USB/IP stream was over-read by the handshake reader.
     let mut next_bytes = [0u8; 8];
@@ -674,6 +675,58 @@ async fn data_stream_handshake_leaves_trailing_usbip_bytes_untouched() {
         .expect("read trailing usbip bytes");
     assert_eq!(next_bytes, trailing_usbip_bytes);
 
+    writer.await.expect("writer task");
+}
+
+#[tokio::test]
+async fn data_stream_handshake_fast_path_roundtrip_and_backward_compat() {
+    // Legacy JSON without `fast_path` deserializes cleanly with `fast_path: None`.
+    let legacy_json = r#"{"session_token":"tok-legacy","busid":"2-1"}"#;
+    let legacy: DataStreamHandshake = serde_json::from_str(legacy_json).expect("parse legacy");
+    assert_eq!(legacy, DataStreamHandshake::new("tok-legacy", "2-1"));
+    assert_eq!(legacy.fast_path, None);
+    let reencoded = serde_json::to_string(&legacy).expect("encode legacy");
+    assert!(
+        !reencoded.contains("fast_path"),
+        "fast_path: None must be omitted from JSON for backward compatibility"
+    );
+
+    // FastPathKind::Adb handshake round-trips without over-reading trailing 24-byte ADB CNXN header.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let hs = DataStreamHandshake::new_fast_path("tok-adb-1", "1-2", FastPathKind::Adb);
+    let adb_cnxn_prefix: [u8; 24] = [
+        0x43, 0x4e, 0x58, 0x4e, // "CNXN"
+        0x00, 0x00, 0x00, 0x01, // version
+        0x00, 0x00, 0x10, 0x00, // maxdata
+        0x00, 0x00, 0x00, 0x00, // data_length = 0
+        0x00, 0x00, 0x00, 0x00, // data_check = 0
+        0xbc, 0xb1, 0xa7, 0xb1, // magic = CNXN ^ 0xffffffff
+    ];
+
+    let writer = tokio::spawn(async move {
+        write_data_handshake(&mut client, &hs)
+            .await
+            .expect("write fast_path handshake");
+        client
+            .write_all(&adb_cnxn_prefix)
+            .await
+            .expect("write adb cnxn");
+        client.flush().await.expect("flush");
+    });
+
+    let decoded = read_data_handshake(&mut server)
+        .await
+        .expect("read fast_path handshake");
+    assert_eq!(decoded.session_token, "tok-adb-1");
+    assert_eq!(decoded.busid, "1-2");
+    assert_eq!(decoded.fast_path, Some(FastPathKind::Adb));
+
+    let mut trailing = [0u8; 24];
+    server
+        .read_exact(&mut trailing)
+        .await
+        .expect("read trailing adb bytes");
+    assert_eq!(trailing, adb_cnxn_prefix);
     writer.await.expect("writer task");
 }
 

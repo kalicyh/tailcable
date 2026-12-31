@@ -1,8 +1,11 @@
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tailcable_net::MeshConfig;
+use tailcable_net::{
+    LanConfig, MeshConfig, TransportMode, DEFAULT_LAN_DISCOVERY_PORT, DEFAULT_LAN_PAIR_PORT,
+};
 use tailcable_proto::{AccessPolicy, ShareMode, DEFAULT_CONTROL_PORT, DEFAULT_DATA_PORT};
 
 use crate::{DaemonError, Result};
@@ -20,12 +23,166 @@ pub const DEFAULT_DERP_WARN_RTT_MS: f32 = 40.0;
 /// Default number of pre-warmed outbound data streams maintained per remote host.
 pub const DEFAULT_PREWARM_POOL_SIZE: usize = 2;
 
-fn default_hostname() -> String {
-    "tailcable-node".to_string()
+/// Fallback hostname used when the OS hostname cannot be read or sanitizes to empty.
+pub const FALLBACK_HOSTNAME: &str = "tailcable-node";
+
+/// Strips an ASCII suffix from `s` case-insensitively without risking UTF-8 boundary panics.
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    debug_assert!(suffix.is_ascii());
+    if s.len() >= suffix.len() {
+        let split = s.len() - suffix.len();
+        if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+            return Some(&s[..split]);
+        }
+    }
+    None
 }
 
-fn default_state_dir() -> PathBuf {
-    PathBuf::from(".tailcable")
+/// Sanitizes a raw OS hostname into a Tailscale/mDNS-friendly DNS label.
+///
+/// Strips trailing `.` plus a trailing `.local` or `.lan` suffix (case-insensitive),
+/// retains only ASCII `[A-Za-z0-9-]`, collapses repeated `-`, trims leading/trailing `-`,
+/// and enforces the 63-byte DNS label limit. Returns `None` if nothing valid remains.
+pub fn sanitize_hostname(raw: &str) -> Option<String> {
+    let mut base = raw.trim().trim_end_matches('.');
+    if let Some(stripped) = strip_ascii_suffix_ignore_case(base, ".local") {
+        base = stripped;
+    } else if let Some(stripped) = strip_ascii_suffix_ignore_case(base, ".lan") {
+        base = stripped;
+    }
+
+    let mut out = String::with_capacity(base.len().min(63));
+    let mut prev_dash = true; // suppresses leading '-'
+
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+
+    while out.ends_with('-') {
+        out.pop();
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[cfg(unix)]
+fn read_os_hostname() -> Option<String> {
+    use std::ffi::{c_char, c_int, CStr};
+
+    extern "C" {
+        fn gethostname(name: *mut c_char, len: usize) -> c_int;
+    }
+
+    // POSIX guarantees HOST_NAME_MAX <= 255; reserve the final byte for NUL.
+    let mut buf = [0 as c_char; 256];
+    let len = buf.len() - 1;
+    // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes; we write a trailing
+    // NUL byte before reading back via `CStr::from_ptr`.
+    let rc = unsafe { gethostname(buf.as_mut_ptr(), len) };
+    if rc == 0 {
+        buf[len] = 0;
+        // SAFETY: `buf` is guaranteed NUL-terminated at or before index `len`.
+        let raw = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    if let Ok(env_host) = std::env::var("HOSTNAME") {
+        let trimmed = env_host.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    if let Ok(file_host) = fs::read_to_string("/etc/hostname") {
+        let trimmed = file_host.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    None
+}
+
+#[cfg(windows)]
+fn read_os_hostname() -> Option<String> {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_os_hostname() -> Option<String> {
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Returns the default TailCable node hostname derived from the machine's OS hostname
+/// (e.g., `MacBook-Air-M4` on macOS or `%COMPUTERNAME%` on Windows), sanitized for
+/// Tailscale/mDNS compatibility. Falls back to [`FALLBACK_HOSTNAME`] (`"tailcable-node"`)
+/// if lookup fails or sanitizes to empty.
+pub fn default_hostname() -> String {
+    read_os_hostname()
+        .as_deref()
+        .and_then(sanitize_hostname)
+        .unwrap_or_else(|| FALLBACK_HOSTNAME.to_string())
+}
+
+/// Returns a stable, absolute, user-writable state directory so both CLI commands
+/// and GUI bundles (such as macOS `.app` launched with `cwd = /` or Windows shortcuts
+/// under `Program Files`) share one writable state directory and IPC socket path.
+///
+/// Uses `~/.tailcable` on Unix (short path safely under macOS's 104-byte Unix socket
+/// `SUN_LEN` limit) and `%LOCALAPPDATA%\TailCable` (falling back to `%USERPROFILE%\.tailcable`)
+/// on Windows.
+pub fn default_state_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            if !local_app_data.is_empty() {
+                return PathBuf::from(local_app_data).join("TailCable");
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            if !profile.is_empty() {
+                return PathBuf::from(profile).join(".tailcable");
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            if !home.is_empty() {
+                return PathBuf::from(home).join(".tailcable");
+            }
+        }
+    }
+
+    std::env::temp_dir().join("tailcable")
 }
 
 const fn default_control_port() -> u16 {
@@ -60,6 +217,14 @@ const fn default_prewarm_pool_size() -> usize {
     DEFAULT_PREWARM_POOL_SIZE
 }
 
+const fn default_lan_discovery_port() -> u16 {
+    DEFAULT_LAN_DISCOVERY_PORT
+}
+
+const fn default_lan_pair_port() -> u16 {
+    DEFAULT_LAN_PAIR_PORT
+}
+
 /// Persisted USB slot sharing rule stored in `tailcable.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedShareConfig {
@@ -87,11 +252,23 @@ pub struct TailCableConfig {
     #[serde(default)]
     pub ephemeral: bool,
 
+    /// Transport mode (`lan`, `tailscale`, or `hybrid`). Defaults to `hybrid`.
+    #[serde(default)]
+    pub mode: TransportMode,
+
     #[serde(default = "default_control_port")]
     pub control_port: u16,
 
     #[serde(default = "default_data_port")]
     pub data_port: u16,
+
+    /// UDP port used for LAN multicast/broadcast auto-discovery (`0` disables discovery).
+    #[serde(default = "default_lan_discovery_port")]
+    pub lan_discovery_port: u16,
+
+    /// TCP port used for LAN 1-click & 6-digit PIN pairing (`0` selects an ephemeral port).
+    #[serde(default = "default_lan_pair_port")]
+    pub lan_pair_port: u16,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipc_socket_path: Option<PathBuf>,
@@ -126,8 +303,11 @@ impl Default for TailCableConfig {
             control_url: None,
             auth_key: None,
             ephemeral: false,
+            mode: TransportMode::default(),
             control_port: default_control_port(),
             data_port: default_data_port(),
+            lan_discovery_port: default_lan_discovery_port(),
+            lan_pair_port: default_lan_pair_port(),
             ipc_socket_path: None,
             lease_timeout_ms: default_lease_timeout_ms(),
             heartbeat_interval_ms: default_heartbeat_interval_ms(),
@@ -231,6 +411,13 @@ impl TailCableConfig {
                 "control_port and data_port must be distinct".to_string(),
             ));
         }
+        if self.lan_pair_port != 0
+            && (self.lan_pair_port == self.control_port || self.lan_pair_port == self.data_port)
+        {
+            return Err(DaemonError::InvalidConfig(
+                "lan_pair_port must be distinct from control_port and data_port".to_string(),
+            ));
+        }
         if self.lease_timeout_ms == 0 || self.heartbeat_interval_ms == 0 {
             return Err(DaemonError::InvalidConfig(
                 "lease_timeout_ms and heartbeat_interval_ms must be > 0".to_string(),
@@ -262,6 +449,18 @@ impl TailCableConfig {
             auth_key: self.auth_key.clone(),
             control_url: self.control_url.clone(),
             ephemeral: self.ephemeral,
+        }
+    }
+
+    /// Converts LAN transport settings into a [`LanConfig`] for `LanTransport::new`.
+    pub fn to_lan_config(&self) -> LanConfig {
+        LanConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            control_port: self.control_port,
+            data_port: self.data_port,
+            discovery_port: self.lan_discovery_port,
+            pair_port: self.lan_pair_port,
+            enable_discovery: self.lan_discovery_port != 0,
         }
     }
 

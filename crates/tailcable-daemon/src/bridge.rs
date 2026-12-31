@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -161,19 +161,24 @@ async fn handle_data_connection(
         }
     };
 
-    let consumed =
-        match leases.consume_session_token(&handshake.session_token, &handshake.busid, &peer) {
-            Ok(consumed) => consumed,
-            Err(err) => {
-                warn!(
-                    peer = %peer.hostname,
-                    busid = %handshake.busid,
-                    error = %err,
-                    "rejecting data stream: session token validation failed"
-                );
-                return;
-            }
-        };
+    let consumed = match leases.consume_session_token_for(
+        &handshake.session_token,
+        &handshake.busid,
+        handshake.fast_path,
+        &peer,
+    ) {
+        Ok(consumed) => consumed,
+        Err(err) => {
+            warn!(
+                peer = %peer.hostname,
+                busid = %handshake.busid,
+                fast_path = ?handshake.fast_path,
+                error = %err,
+                "rejecting data stream: session token validation failed"
+            );
+            return;
+        }
+    };
 
     let ctx = DataSessionContext {
         peer,
@@ -320,18 +325,69 @@ pub struct BridgeStats {
     pub remote_to_local_bytes: u64,
 }
 
-/// Handle to an active client-side `127.0.0.1:<port>` loopback bridge forwarding raw
-/// USB/IP bytes between a local VHCI driver socket and a remote TailCable Data Plane stream.
+/// Network binding and peer-IP acceptance scope for [`LoopbackBridge`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BridgeBindScope {
+    /// Binds `127.0.0.1:0` and accepts loopback peers only (`127.0.0.0/8`, `::1`).
+    #[default]
+    LoopbackOnly,
+    /// Binds `0.0.0.0:0` and accepts ONLY loopback peers or Apple `Virtualization.framework`
+    /// `vmnet` NAT guests (`192.168.64.0/24`, including IPv4-mapped IPv6 `::ffff:192.168.64.x`).
+    /// Any other LAN/external IP is dropped immediately without leaking USB/IP data.
+    LoopbackAndVmnet,
+}
+
+/// Returns `true` if `ip` is permitted to connect to a [`LoopbackBridge`] with `scope`.
+pub fn is_allowed_bridge_peer(ip: IpAddr, scope: BridgeBindScope) -> bool {
+    let normalized = match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    };
+
+    if normalized.is_loopback() {
+        return true;
+    }
+
+    match scope {
+        BridgeBindScope::LoopbackOnly => false,
+        BridgeBindScope::LoopbackAndVmnet => match normalized {
+            IpAddr::V4(v4) => {
+                let [a, b, c, _] = v4.octets();
+                a == 192 && b == 168 && c == 64
+            }
+            IpAddr::V6(_) => false,
+        },
+    }
+}
+
+/// Handle to an active client-side local TCP bridge forwarding raw USB/IP bytes between a
+/// local VHCI driver (or macOS `vfkit` Micro-VM on `vmnet`) and a remote TailCable Data Plane stream.
 pub struct LoopbackBridgeHandle {
     local_addr: SocketAddr,
+    bound_addr: SocketAddr,
+    scope: BridgeBindScope,
     shutdown_tx: watch::Sender<bool>,
     task: JoinHandle<Result<BridgeStats>>,
 }
 
 impl LoopbackBridgeHandle {
-    /// Returns the local `127.0.0.1:<port>` address that the OS VHCI driver should connect to.
+    /// Returns the connectable local `127.0.0.1:<port>` address (with the exact bound port
+    /// also reachable on `192.168.64.1:<port>` when [`BridgeBindScope::LoopbackAndVmnet`] is active).
     pub const fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Returns the underlying OS socket bind address (`127.0.0.1:<port>` or `0.0.0.0:<port>`).
+    pub const fn bound_addr(&self) -> SocketAddr {
+        self.bound_addr
+    }
+
+    /// Returns the active [`BridgeBindScope`] enforced on incoming connections.
+    pub const fn bind_scope(&self) -> BridgeBindScope {
+        self.scope
     }
 
     /// Waits for the bidirectional bridge to complete and returns byte counts.
@@ -348,7 +404,8 @@ impl LoopbackBridgeHandle {
     }
 }
 
-/// Client-side Loopback TCP Bridge (`127.0.0.1:0` with `TCP_NODELAY` and tuned socket buffers).
+/// Client-side Loopback TCP Bridge (`127.0.0.1:0` or `0.0.0.0:0` filtered to loopback + `vmnet`,
+/// with `TCP_NODELAY` and tuned socket buffers).
 pub struct LoopbackBridge;
 
 impl LoopbackBridge {
@@ -358,6 +415,15 @@ impl LoopbackBridge {
         pool: &Arc<PrewarmedStreamPool>,
         handshake: DataStreamHandshake,
     ) -> Result<LoopbackBridgeHandle> {
+        Self::start_with_pool_scoped(pool, handshake, BridgeBindScope::LoopbackOnly).await
+    }
+
+    /// Same as [`Self::start_with_pool`], with an explicit [`BridgeBindScope`].
+    pub async fn start_with_pool_scoped(
+        pool: &Arc<PrewarmedStreamPool>,
+        handshake: DataStreamHandshake,
+        scope: BridgeBindScope,
+    ) -> Result<LoopbackBridgeHandle> {
         handshake.validate()?;
         let (mut stream, was_prewarmed) = pool.acquire().await?;
 
@@ -366,41 +432,76 @@ impl LoopbackBridge {
                 debug!(error = %err, "pre-warmed stream failed handshake; retrying with fresh dial");
                 let mut fresh = pool.dial_fresh().await?;
                 write_data_handshake(&mut fresh, &handshake).await?;
-                return Self::bind_and_spawn(fresh).await;
+                return Self::bind_and_spawn(fresh, scope).await;
             }
             return Err(err.into());
         }
 
-        Self::bind_and_spawn(stream).await
+        Self::bind_and_spawn(stream, scope).await
     }
 
     /// Transmits [`DataStreamHandshake`] on `mesh_stream` and binds a local `127.0.0.1:0`
     /// TCP listener that pumps bytes bidirectionally once the local VHCI driver connects.
     pub async fn start_with_stream(
+        mesh_stream: Box<dyn AsyncMeshStream>,
+        handshake: DataStreamHandshake,
+    ) -> Result<LoopbackBridgeHandle> {
+        Self::start_with_stream_scoped(mesh_stream, handshake, BridgeBindScope::LoopbackOnly).await
+    }
+
+    /// Same as [`Self::start_with_stream`], with an explicit [`BridgeBindScope`].
+    pub async fn start_with_stream_scoped(
         mut mesh_stream: Box<dyn AsyncMeshStream>,
         handshake: DataStreamHandshake,
+        scope: BridgeBindScope,
     ) -> Result<LoopbackBridgeHandle> {
         handshake.validate()?;
         write_data_handshake(&mut mesh_stream, &handshake).await?;
-        Self::bind_and_spawn(mesh_stream).await
+        Self::bind_and_spawn(mesh_stream, scope).await
     }
 
     async fn bind_and_spawn(
-        mut mesh_stream: Box<dyn AsyncMeshStream>,
+        mesh_stream: Box<dyn AsyncMeshStream>,
+        scope: BridgeBindScope,
     ) -> Result<LoopbackBridgeHandle> {
-        let listener = bind_tuned_loopback_listener()?;
-        let local_addr = listener.local_addr()?;
+        Self::bind_and_spawn_with_filter(mesh_stream, scope, move |ip| {
+            is_allowed_bridge_peer(ip, scope)
+        })
+        .await
+    }
+
+    pub(crate) async fn bind_and_spawn_with_filter<F>(
+        mut mesh_stream: Box<dyn AsyncMeshStream>,
+        scope: BridgeBindScope,
+        mut allow_peer: F,
+    ) -> Result<LoopbackBridgeHandle>
+    where
+        F: FnMut(IpAddr) -> bool + Send + 'static,
+    {
+        let listener = bind_tuned_bridge_listener(scope)?;
+        let bound_addr = listener.local_addr()?;
+        let local_addr = SocketAddr::from(([127, 0, 0, 1], bound_addr.port()));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let task = tokio::spawn(async move {
-            let mut local_stream = tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    return Ok(BridgeStats::default());
+            let mut local_stream = loop {
+                let (stream, peer_addr) = tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        return Ok(BridgeStats::default());
+                    }
+                    accepted = listener.accept() => accepted?,
+                };
+
+                if allow_peer(peer_addr.ip()) {
+                    break stream;
                 }
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted?;
-                    stream
-                }
+
+                warn!(
+                    %peer_addr,
+                    ?scope,
+                    "rejecting unauthorized peer connecting to USB/IP bridge listener"
+                );
+                drop(stream);
             };
 
             local_stream.set_nodelay(true)?;
@@ -421,20 +522,26 @@ impl LoopbackBridge {
 
         Ok(LoopbackBridgeHandle {
             local_addr,
+            bound_addr,
+            scope,
             shutdown_tx,
             task,
         })
     }
 }
 
-fn bind_tuned_loopback_listener() -> Result<TcpListener> {
+fn bind_tuned_bridge_listener(scope: BridgeBindScope) -> Result<TcpListener> {
     let socket = TcpSocket::new_v4()?;
     if let Err(err) = socket.set_recv_buffer_size(LOOPBACK_SOCKET_BUF_BYTES) {
-        debug!(error = %err, "unable to tune loopback SO_RCVBUF (continuing with OS default)");
+        debug!(error = %err, "unable to tune bridge SO_RCVBUF (continuing with OS default)");
     }
     if let Err(err) = socket.set_send_buffer_size(LOOPBACK_SOCKET_BUF_BYTES) {
-        debug!(error = %err, "unable to tune loopback SO_SNDBUF (continuing with OS default)");
+        debug!(error = %err, "unable to tune bridge SO_SNDBUF (continuing with OS default)");
     }
-    socket.bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+    let bind_ip = match scope {
+        BridgeBindScope::LoopbackOnly => [127, 0, 0, 1],
+        BridgeBindScope::LoopbackAndVmnet => [0, 0, 0, 0],
+    };
+    socket.bind(SocketAddr::from((bind_ip, 0)))?;
     Ok(socket.listen(16)?)
 }

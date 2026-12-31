@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use crate::bridge::{
     DataPlaneServer, DataSessionContext, DataSessionHandler, LoopbackBridge, PrewarmedStreamPool,
 };
-use crate::config::{SavedShareConfig, TailCableConfig};
+use crate::config::{default_hostname, sanitize_hostname, SavedShareConfig, TailCableConfig};
 use crate::control::{
     as_control_error, assess_link_quality, evaluate_flash_warning, ControlClient, ControlServer,
     ControlServerConfig,
@@ -137,10 +137,15 @@ fn config_toml_round_trip_and_validation() {
     let dir = temp_test_dir("cfg");
     let cfg_path = dir.join("tailcable.toml");
 
-    // Non-existent path returns defaults
+    // Non-existent path returns defaults with an absolute, writable user state_dir
     let default_cfg = TailCableConfig::load_or_default(&cfg_path).expect("load_or_default");
     assert_eq!(default_cfg.control_port, 32410);
     assert_eq!(default_cfg.data_port, 32400);
+    assert!(
+        default_cfg.state_dir.is_absolute(),
+        "default state_dir must be absolute so macOS .app (cwd=/) never writes to /: {:?}",
+        default_cfg.state_dir
+    );
 
     let slot =
         PhysicalSlotId::with_companion_ports("2", vec![3], vec![PortAddress::new("1", vec![3])]);
@@ -150,8 +155,11 @@ fn config_toml_round_trip_and_validation() {
         control_url: Some("https://hs.example.com".into()),
         auth_key: Some("tskey-auth-secret".into()),
         ephemeral: true,
+        mode: crate::TransportMode::Lan,
         control_port: 32410,
         data_port: 32400,
+        lan_discovery_port: 32411,
+        lan_pair_port: 32412,
         ipc_socket_path: Some(dir.join("daemon.sock")),
         lease_timeout_ms: 45_000,
         heartbeat_interval_ms: 5_000,
@@ -204,6 +212,71 @@ fn config_toml_round_trip_and_validation() {
     assert!(matches!(cfg.validate(), Err(DaemonError::InvalidConfig(_))));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sanitize_hostname_strips_suffixes_normalizes_and_enforces_dns_label_limits() {
+    assert_eq!(
+        sanitize_hostname("MacBook-Air-M4.local").as_deref(),
+        Some("MacBook-Air-M4")
+    );
+    assert_eq!(
+        sanitize_hostname("MacBook-Air-M4.LOCAL.").as_deref(),
+        Some("MacBook-Air-M4")
+    );
+    assert_eq!(sanitize_hostname("dev-box.lan").as_deref(), Some("dev-box"));
+    assert_eq!(
+        sanitize_hostname("DEV-WORKSTATION.LAN").as_deref(),
+        Some("DEV-WORKSTATION")
+    );
+    assert_eq!(
+        sanitize_hostname("Alice's MacBook Pro.local").as_deref(),
+        Some("Alice-s-MacBook-Pro")
+    );
+    assert_eq!(
+        sanitize_hostname("  ---my__host...name---  ").as_deref(),
+        Some("my-host-name")
+    );
+    // Multi-byte UTF-8 prefix + ASCII .local suffix must never panic on char boundaries
+    assert_eq!(
+        sanitize_hostname("张三的MacBook.local").as_deref(),
+        Some("MacBook")
+    );
+    assert_eq!(sanitize_hostname("中文主机名"), None);
+    assert_eq!(sanitize_hostname(""), None);
+    assert_eq!(sanitize_hostname("   "), None);
+    assert_eq!(sanitize_hostname("---"), None);
+    assert_eq!(sanitize_hostname(".local"), None);
+    assert_eq!(sanitize_hostname(".lan"), None);
+
+    // Enforces 63-char DNS label limit and strips any trailing '-' created at the cutoff
+    let long = "a".repeat(70);
+    assert_eq!(sanitize_hostname(&long), Some("a".repeat(63)));
+
+    let dash_at_cutoff = format!("{}-b", "a".repeat(62));
+    assert_eq!(sanitize_hostname(&dash_at_cutoff), Some("a".repeat(62)));
+
+    // Leading dashes should not consume the 63-char budget
+    let leading_dashes = format!("---{}", "b".repeat(63));
+    assert_eq!(sanitize_hostname(&leading_dashes), Some("b".repeat(63)));
+}
+
+#[test]
+fn default_hostname_returns_valid_distinct_machine_label() {
+    let host = default_hostname();
+    assert!(!host.is_empty());
+    assert!(host.len() <= 63);
+    assert!(!host.starts_with('-'));
+    assert!(!host.ends_with('-'));
+    assert!(!host.contains("--"));
+    assert!(host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    assert!(!host.to_ascii_lowercase().ends_with(".local"));
+    assert!(!host.to_ascii_lowercase().ends_with(".lan"));
+
+    let cfg = TailCableConfig::default();
+    assert_eq!(cfg.hostname, host);
+    cfg.validate()
+        .expect("default config with OS hostname must validate");
 }
 
 #[test]
@@ -1470,4 +1543,1256 @@ async fn runtime_sticky_supervisor_hotplug_and_usbip_session_end_to_end() {
     client_services.shutdown().await;
     host_services.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn lan_mode_one_click_confirm_pin_fallback_and_control_plane_zero_tailscale() {
+    use tailcable_net::{LanConfig, LanTransport, TransportMode};
+
+    let dir = temp_test_dir("lan-e2e");
+
+    // Verify transport factory builds Lan / Tailscale / Hybrid cleanly
+    let lan_factory_cfg = TailCableConfig {
+        hostname: "lan-only".into(),
+        state_dir: dir.join("factory-lan"),
+        mode: TransportMode::Lan,
+        lan_discovery_port: 0,
+        lan_pair_port: 0,
+        ..TailCableConfig::default()
+    };
+    let built_lan =
+        crate::create_transport_for_config(&lan_factory_cfg).expect("build lan transport");
+    assert!(built_lan.lan.is_some());
+
+    let hybrid_factory_cfg = TailCableConfig {
+        mode: TransportMode::Hybrid,
+        ..lan_factory_cfg.clone()
+    };
+    let built_hybrid =
+        crate::create_transport_for_config(&hybrid_factory_cfg).expect("build hybrid transport");
+    assert!(built_hybrid.lan.is_some());
+
+    let ts_factory_cfg = TailCableConfig {
+        mode: TransportMode::Tailscale,
+        ..lan_factory_cfg
+    };
+    let built_ts =
+        crate::create_transport_for_config(&ts_factory_cfg).expect("build tailscale transport");
+    assert!(built_ts.lan.is_none());
+
+    // Start two real LanTransport nodes on loopback with ZERO Tailscale account!
+    let host_lan = Arc::new(LanTransport::new(LanConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        control_port: 0,
+        data_port: 0,
+        discovery_port: 0,
+        pair_port: 0,
+        enable_discovery: false,
+    }));
+    let client_lan = Arc::new(LanTransport::new(LanConfig {
+        bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        control_port: 0,
+        data_port: 0,
+        discovery_port: 0,
+        pair_port: 0,
+        enable_discovery: false,
+    }));
+
+    let host_cfg = TailCableConfig {
+        hostname: "lan-host-a".into(),
+        state_dir: dir.join("host-state"),
+        mode: TransportMode::Lan,
+        control_port: 32510,
+        data_port: 32500,
+        lan_discovery_port: 0,
+        lan_pair_port: 0,
+        ..TailCableConfig::default()
+    };
+    let client_cfg = TailCableConfig {
+        hostname: "lan-client-b".into(),
+        state_dir: dir.join("client-state"),
+        mode: TransportMode::Lan,
+        control_port: 32520,
+        data_port: 32530,
+        lan_discovery_port: 0,
+        lan_pair_port: 0,
+        ..TailCableConfig::default()
+    };
+
+    host_lan
+        .start(host_cfg.to_mesh_config())
+        .await
+        .expect("start host lan");
+    client_lan
+        .start(client_cfg.to_mesh_config())
+        .await
+        .expect("start client lan");
+
+    let host_daemon = TailCableDaemon::with_built_transport(
+        host_cfg.clone(),
+        crate::BuiltTransport {
+            transport: Arc::clone(&host_lan) as Arc<dyn MeshTransport>,
+            lan: Some(Arc::clone(&host_lan)),
+        },
+    )
+    .expect("host daemon");
+    let client_daemon = TailCableDaemon::with_built_transport(
+        client_cfg,
+        crate::BuiltTransport {
+            transport: Arc::clone(&client_lan) as Arc<dyn MeshTransport>,
+            lan: Some(Arc::clone(&client_lan)),
+        },
+    )
+    .expect("client daemon");
+
+    let host_services = host_daemon
+        .start_services(
+            EchoDataHandler::new(),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start host services");
+    let client_services = client_daemon
+        .start_services(
+            EchoDataHandler::new(),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start client services");
+
+    let host_ep = host_services.ipc.endpoint().clone();
+    let client_ep = client_services.ipc.endpoint().clone();
+    let host_pair_target = format!("127.0.0.1:{}", host_lan.pair_port());
+
+    // 1. 1-Click Confirm Pairing via IPC: client calls LanRequestPair -> host sees LanPendingPairs -> host calls LanApprovePair
+    let req_task = {
+        let ep = client_ep.clone();
+        let target = host_pair_target.clone();
+        tokio::spawn(
+            async move { IpcClient::call(&ep, IpcRequest::LanRequestPair { target }).await },
+        )
+    };
+
+    let pending_id = loop {
+        match IpcClient::call(&host_ep, IpcRequest::LanPendingPairs)
+            .await
+            .expect("pending pairs")
+        {
+            IpcResponse::LanPendingPairs { requests, .. } if !requests.is_empty() => {
+                assert_eq!(requests[0].hostname, "lan-client-b");
+                assert_eq!(requests[0].confirm_code.len(), 6);
+                break requests[0].request_id.clone();
+            }
+            IpcResponse::LanPendingPairs { .. } => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => panic!("expected LanPendingPairs, got {other:?}"),
+        }
+    };
+
+    // Host approves via IPC -> both sides become paired
+    let approved_peer = match IpcClient::call(
+        &host_ep,
+        IpcRequest::LanApprovePair {
+            request_id: pending_id,
+        },
+    )
+    .await
+    .expect("approve pair")
+    {
+        IpcResponse::LanPaired { peer } => peer,
+        other => panic!("expected LanPaired on approve, got {other:?}"),
+    };
+    assert_eq!(approved_peer.hostname, "lan-client-b");
+
+    match req_task.await.expect("join req").expect("client pair resp") {
+        IpcResponse::LanPaired { peer } => assert_eq!(peer.hostname, "lan-host-a"),
+        other => panic!("expected LanPaired on initiator, got {other:?}"),
+    }
+
+    // 2. Share a USB slot on Host restricted strictly to `tag:lan:paired` -> Client lists & acquires lease over LAN!
+    let slot =
+        PhysicalSlotId::with_companion_ports("2", vec![3], vec![PortAddress::new("1", vec![3])]);
+    host_daemon.leases().share_slot(
+        "2-3",
+        ShareMode::PortSticky(slot),
+        AccessPolicy::for_tags(["lan:paired"]),
+        Some(PresentUsbDevice {
+            bus_id: "2".into(),
+            port_chain: vec![3],
+            busid: "2-3".into(),
+            summary: sample_adb_device(),
+        }),
+    );
+
+    let ctrl = ControlClient::connect(client_lan.as_ref(), "lan-host-a", host_cfg.control_port)
+        .await
+        .expect("connect control plane over paired LAN");
+    let slots = ctrl.list_shared_slots().await.expect("list slots over LAN");
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0].slot_id, "2-3");
+
+    let lease = ctrl
+        .acquire_lease("2-3", ClientCapabilities::default())
+        .await
+        .expect("acquire lease over LAN with WhoIs tag lan:paired");
+    assert_eq!(lease.busid.as_deref(), Some("2-3"));
+    assert!(lease.session_token.is_some());
+    ctrl.release_lease(&lease.lease.lease_id)
+        .await
+        .expect("release lease");
+    ctrl.close();
+
+    // 3. Unpair via IPC & verify 6-digit PIN fallback re-pairs cleanly via IPC
+    let client_node_id = client_lan.node_id().expect("client node_id");
+    assert!(matches!(
+        IpcClient::call(
+            &host_ep,
+            IpcRequest::LanUnpair {
+                node_id: client_node_id,
+            }
+        )
+        .await
+        .expect("unpair"),
+        IpcResponse::LanUnpaired { .. }
+    ));
+
+    let code = match IpcClient::call(&host_ep, IpcRequest::LanGenerateCode)
+        .await
+        .expect("gen code")
+    {
+        IpcResponse::LanPairingCode(c) => c,
+        other => panic!("expected LanPairingCode, got {other:?}"),
+    };
+    assert_eq!(code.code.len(), 6);
+
+    match IpcClient::call(
+        &client_ep,
+        IpcRequest::LanPair {
+            target: host_pair_target,
+            code: code.code,
+        },
+    )
+    .await
+    .expect("pin pair")
+    {
+        IpcResponse::LanPaired { peer } => assert_eq!(peer.hostname, "lan-host-a"),
+        other => panic!("expected LanPaired via PIN, got {other:?}"),
+    }
+
+    // LanDiscover reports paired_peers cleanly
+    match IpcClient::call(&host_ep, IpcRequest::LanDiscover)
+        .await
+        .expect("lan discover")
+    {
+        IpcResponse::LanDiscovered {
+            paired_peers,
+            pair_port,
+            ..
+        } => {
+            assert_eq!(pair_port, host_lan.pair_port());
+            assert_eq!(paired_peers.len(), 1);
+            assert_eq!(paired_peers[0].hostname, "lan-client-b");
+        }
+        other => panic!("expected LanDiscovered, got {other:?}"),
+    }
+
+    client_services.shutdown().await;
+    host_services.shutdown().await;
+    let _ = host_lan.shutdown().await;
+    let _ = client_lan.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn zero_vm_adb_fastpath_cnxn_wrte_reconnect_and_fastboot_transition() {
+    use crate::runtime::{
+        AdbTransportFactory, ClientAttachHook, HostDeviceBackendFactory, StickyAttachEvent,
+        UsbIpDataHandler,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tailcable_sys::{
+        AttachedPortHandle, AttachedPortInfo, ClientVhciAdapter, EnumeratedUsbDevice, HotplugEvent,
+        TopologyProvider, VhciBackendKind,
+    };
+    use tailcable_usbip::mock::MockFlashDeviceBackend;
+    use tailcable_usbip::{
+        adb_cmd, parse_header, AdbPacketHeader, AdbUsbTransport, DeviceRegistry,
+        MockAdbUsbTransport, UsbDeviceBackend, ADB_HEADER_LEN,
+    };
+    use tailcable_usbip_proto::{
+        op_status, read_op_reply, write_op_request, CodecLimits, OpReply, OpRequest,
+    };
+
+    // 1. Verify strict fast_path token binding in PortStickyLeaseManager.
+    {
+        let mgr = PortStickyLeaseManager::new(LeaseManagerConfig::default());
+        let t0 = Instant::now();
+        let peer_b = peer_id("node-b", "dev-macbook", 2, &["tag:flasher"]);
+        mgr.share_slot(
+            "2-3",
+            ShareMode::PortSticky(PhysicalSlotId::new("2", vec![3])),
+            AccessPolicy::for_tags(["tag:flasher"]),
+            Some(PresentUsbDevice {
+                bus_id: "2".into(),
+                port_chain: vec![3],
+                busid: "2-3".into(),
+                summary: sample_adb_device(),
+            }),
+        );
+        let acq = mgr
+            .acquire_lease_at("2-3", &peer_b, ClientCapabilities::default(), t0)
+            .expect("acquire");
+        let usbip_tok = acq.session_token.expect("usbip token");
+        assert!(matches!(
+            mgr.consume_session_token_for_at(
+                &usbip_tok,
+                "2-3",
+                Some(FastPathKind::Adb),
+                &peer_b,
+                t0 + Duration::from_secs(1),
+            ),
+            Err(TokenValidationError::FastPathMismatch {
+                expected: None,
+                requested: Some(FastPathKind::Adb),
+            })
+        ));
+        let fp = mgr
+            .request_fast_path_at(
+                "2-3",
+                FastPathKind::Adb,
+                &peer_b,
+                t0 + Duration::from_secs(1),
+            )
+            .expect("request adb fast path");
+        assert!(matches!(
+            mgr.consume_session_token_for_at(
+                &fp.session_token,
+                "2-3",
+                None,
+                &peer_b,
+                t0 + Duration::from_secs(2),
+            ),
+            Err(TokenValidationError::FastPathMismatch {
+                expected: Some(FastPathKind::Adb),
+                requested: None,
+            })
+        ));
+        let consumed = mgr
+            .consume_session_token_for_at(
+                &fp.session_token,
+                "2-3",
+                Some(FastPathKind::Adb),
+                &peer_b,
+                t0 + Duration::from_secs(2),
+            )
+            .expect("matching fast_path token succeeds");
+        assert_eq!(consumed.fast_path, Some(FastPathKind::Adb));
+    }
+
+    struct MockTopology {
+        devices: std::sync::Mutex<Vec<EnumeratedUsbDevice>>,
+        hotplug_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<HotplugEvent>>>,
+    }
+
+    impl TopologyProvider for MockTopology {
+        fn list_devices(&self) -> tailcable_sys::Result<Vec<EnumeratedUsbDevice>> {
+            Ok(self.devices.lock().expect("lock").clone())
+        }
+
+        fn resolve_physical_slot(&self, dev: &EnumeratedUsbDevice) -> PhysicalSlotId {
+            if dev.bus_id == "2" && dev.port_chain == [3] {
+                PhysicalSlotId::with_companion_ports(
+                    "2",
+                    vec![3],
+                    vec![PortAddress::new("1", vec![3])],
+                )
+            } else {
+                PhysicalSlotId::new(dev.bus_id.clone(), dev.port_chain.clone())
+            }
+        }
+
+        fn watch_hotplug(
+            &self,
+        ) -> tailcable_sys::Result<tokio::sync::mpsc::Receiver<HotplugEvent>> {
+            self.hotplug_rx
+                .lock()
+                .expect("lock")
+                .take()
+                .ok_or_else(|| tailcable_sys::SysError::Usb("already taken".into()))
+        }
+    }
+
+    struct MockBackendFactory;
+    #[async_trait]
+    impl HostDeviceBackendFactory for MockBackendFactory {
+        async fn open_device(
+            &self,
+            dev: &EnumeratedUsbDevice,
+        ) -> Result<Arc<dyn UsbDeviceBackend>> {
+            if dev.summary.inferred_mode == InferredDeviceMode::Fastboot {
+                Ok(MockFlashDeviceBackend::new_fastboot())
+            } else {
+                Ok(MockFlashDeviceBackend::new_adb())
+            }
+        }
+    }
+
+    struct MockAdbFactory {
+        opens: AtomicUsize,
+        last_seen: std::sync::Mutex<Option<(String, u16, u16)>>,
+    }
+    #[async_trait]
+    impl AdbTransportFactory for MockAdbFactory {
+        async fn open_adb_transport(
+            &self,
+            busid: &str,
+            vid: u16,
+            pid: u16,
+        ) -> Result<Arc<dyn AdbUsbTransport>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            *self.last_seen.lock().expect("lock") = Some((busid.to_string(), vid, pid));
+            Ok(MockAdbUsbTransport::new(512))
+        }
+    }
+
+    struct RecordingVhci {
+        attached_busids: tokio::sync::Mutex<Vec<String>>,
+        detached_busids: tokio::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl ClientVhciAdapter for RecordingVhci {
+        async fn attach(
+            &self,
+            local_addr: SocketAddr,
+            busid: &str,
+            devid: u32,
+            speed: UsbSpeed,
+        ) -> tailcable_sys::Result<AttachedPortHandle> {
+            let mut list = self.attached_busids.lock().await;
+            let rhport = list.len() as u32;
+            list.push(busid.to_string());
+            Ok(AttachedPortHandle {
+                rhport,
+                busid: busid.to_string(),
+                devid,
+                speed,
+                backend: VhciBackendKind::LinuxVhciHcd,
+                local_addr,
+            })
+        }
+
+        async fn detach(&self, handle: &AttachedPortHandle) -> tailcable_sys::Result<()> {
+            self.detached_busids.lock().await.push(handle.busid.clone());
+            Ok(())
+        }
+
+        async fn list_attached(&self) -> tailcable_sys::Result<Vec<AttachedPortInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct ChannelHook {
+        tx: tokio::sync::mpsc::UnboundedSender<StickyAttachEvent>,
+    }
+    #[async_trait]
+    impl ClientAttachHook for ChannelHook {
+        async fn on_event(&self, event: StickyAttachEvent) {
+            let _ = self.tx.send(event);
+        }
+    }
+
+    async fn send_adb_packet(
+        stream: &mut TcpStream,
+        cmd: u32,
+        arg0: u32,
+        arg1: u32,
+        payload: &[u8],
+    ) {
+        let hdr = AdbPacketHeader::new(cmd, arg0, arg1, payload);
+        stream
+            .write_all(&hdr.encode())
+            .await
+            .expect("write adb hdr");
+        if !payload.is_empty() {
+            stream.write_all(payload).await.expect("write adb payload");
+        }
+        stream.flush().await.expect("flush adb");
+    }
+
+    async fn read_adb_packet(stream: &mut TcpStream) -> (AdbPacketHeader, Vec<u8>) {
+        let mut hdr_buf = [0u8; ADB_HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut hdr_buf))
+            .await
+            .expect("adb reply header timeout")
+            .expect("adb reply header");
+        let hdr = parse_header(&hdr_buf).expect("valid adb reply header");
+        let mut payload = vec![0u8; hdr.data_length as usize];
+        if !payload.is_empty() {
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut payload))
+                .await
+                .expect("adb reply payload timeout")
+                .expect("adb reply payload");
+        }
+        (hdr, payload)
+    }
+
+    let make_enum_device =
+        |id: &str, bus: &str, chain: Vec<u8>, busid: &str, summary| EnumeratedUsbDevice {
+            device_id: id.into(),
+            bus_id: bus.into(),
+            port_chain: chain,
+            busnum: bus.parse::<u8>().ok(),
+            device_address: 5,
+            busid: busid.into(),
+            devid: crate::runtime::devid_from_busid(busid),
+            sysfs_path: None,
+            location_id: None,
+            windows_instance_id: None,
+            windows_location_paths: Vec::new(),
+            windows_driver: None,
+            summary,
+        };
+
+    let hub = MockMeshHub::new();
+    let host_transport = Arc::new(
+        LocalMockTransport::new(Arc::clone(&hub))
+            .with_node_id("node-host-adb")
+            .with_tags(["tag:host"]),
+    );
+    let client_transport = Arc::new(
+        LocalMockTransport::new(Arc::clone(&hub))
+            .with_node_id("node-client-mac")
+            .with_tags(["tag:flasher"]),
+    );
+
+    let dir = temp_test_dir("adb-fastpath-e2e");
+    let host_cfg = TailCableConfig {
+        hostname: "adb-host-a".into(),
+        state_dir: dir.join("host"),
+        ..TailCableConfig::default()
+    };
+    let client_cfg = TailCableConfig {
+        hostname: "mac-client-b".into(),
+        state_dir: dir.join("client"),
+        ..TailCableConfig::default()
+    };
+
+    host_transport
+        .start(host_cfg.to_mesh_config())
+        .await
+        .expect("start host");
+    client_transport
+        .start(client_cfg.to_mesh_config())
+        .await
+        .expect("start client");
+
+    let host_daemon = TailCableDaemon::new(host_cfg, host_transport).expect("host daemon");
+    let client_daemon = TailCableDaemon::new(client_cfg, client_transport).expect("client daemon");
+
+    let adb_enum = make_enum_device("dev-adb", "2", vec![3], "2-3", sample_adb_device());
+    let fastboot_enum = make_enum_device("dev-fb", "1", vec![3], "1-3", sample_fastboot_device());
+    let (hp_tx, hp_rx) = tokio::sync::mpsc::channel(16);
+    let topology = Arc::new(MockTopology {
+        devices: std::sync::Mutex::new(vec![adb_enum.clone()]),
+        hotplug_rx: std::sync::Mutex::new(Some(hp_rx)),
+    });
+    let registry = Arc::new(DeviceRegistry::new());
+    let adb_factory = Arc::new(MockAdbFactory {
+        opens: AtomicUsize::new(0),
+        last_seen: std::sync::Mutex::new(None),
+    });
+
+    host_daemon.set_host_runtime(
+        topology,
+        Arc::clone(&registry),
+        Arc::new(MockBackendFactory),
+    );
+    host_daemon.set_adb_transport_factory(Some(Arc::clone(&adb_factory) as _));
+
+    let vhci = Arc::new(RecordingVhci {
+        attached_busids: tokio::sync::Mutex::new(Vec::new()),
+        detached_busids: tokio::sync::Mutex::new(Vec::new()),
+    });
+    let (hook_tx, mut hook_rx) = tokio::sync::mpsc::unbounded_channel();
+    client_daemon.set_vhci_adapter(Some(Arc::clone(&vhci) as _));
+    client_daemon.set_attach_hook(Some(Arc::new(ChannelHook { tx: hook_tx })));
+    client_daemon.set_prefer_adb_fastpath(true);
+
+    let host_services = host_daemon
+        .start_live_services(IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))
+        .await
+        .expect("start host live services");
+    let client_services = client_daemon
+        .start_services(
+            UsbIpDataHandler::new(Arc::new(DeviceRegistry::new())),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start client services");
+
+    let host_ep = host_services.ipc.endpoint().clone();
+    let client_ep = client_services.ipc.endpoint().clone();
+
+    // Share ADB slot on Host A.
+    match IpcClient::call(
+        &host_ep,
+        IpcRequest::Share {
+            slot_id: "2-3".into(),
+            share_mode: ShareMode::PortSticky(PhysicalSlotId::new("2", vec![3])),
+            policy: AccessPolicy::for_peers(["mac-client-b"]),
+        },
+    )
+    .await
+    .expect("share")
+    {
+        IpcResponse::Shared { slot } => assert_eq!(slot.busid.as_deref(), Some("2-3")),
+        other => panic!("expected Shared, got {other:?}"),
+    }
+
+    // Attach from Client B: must route via Zero-VM ADB fast-path WITHOUT invoking VHCI!
+    let attachment = match IpcClient::call(
+        &client_ep,
+        IpcRequest::Attach {
+            peer_addr: "adb-host-a".into(),
+            slot_id: "2-3".into(),
+            sticky: true,
+            control_port: None,
+        },
+    )
+    .await
+    .expect("attach adb")
+    {
+        IpcResponse::Attached { attachment } => *attachment,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    assert_eq!(attachment.state, SlotState::Attached);
+    let adb_addr = attachment
+        .local_bridge_addr
+        .expect("ADB fast-path must expose local_bridge_addr");
+    assert_eq!(adb_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert!(
+        vhci.attached_busids.lock().await.is_empty(),
+        "Zero-VM ADB fast-path must NOT invoke VHCI / Micro-VM!"
+    );
+
+    let ev_initial = tokio::time::timeout(Duration::from_secs(2), hook_rx.recv())
+        .await
+        .expect("initial hook timeout")
+        .expect("initial event");
+    assert!(matches!(
+        ev_initial,
+        StickyAttachEvent::Attached {
+            ref busid,
+            vhci_handle: None,
+            ..
+        } if busid == "2-3"
+    ));
+
+    // Session 1: ADB CNXN + OPEN + 512B WRTE round-trip through local TCP -> Mesh -> Host MockAdbUsbTransport!
+    {
+        let mut s1 = TcpStream::connect(adb_addr).await.expect("connect adb 1");
+        send_adb_packet(
+            &mut s1,
+            adb_cmd::A_CNXN,
+            0x0100_0001,
+            1024 * 1024,
+            b"host::\0",
+        )
+        .await;
+        let (cnxn_hdr, cnxn_payload) = read_adb_packet(&mut s1).await;
+        assert_eq!(cnxn_hdr.command, adb_cmd::A_CNXN);
+        assert!(
+            String::from_utf8_lossy(&cnxn_payload).contains("TailCableMock"),
+            "unexpected CNXN banner: {:?}",
+            String::from_utf8_lossy(&cnxn_payload)
+        );
+
+        send_adb_packet(&mut s1, adb_cmd::A_OPEN, 7, 0, b"shell:id\0").await;
+        let (okay_hdr, _) = read_adb_packet(&mut s1).await;
+        assert_eq!(okay_hdr.command, adb_cmd::A_OKAY);
+
+        let zlp_payload = vec![0x5au8; 512];
+        send_adb_packet(&mut s1, adb_cmd::A_WRTE, 7, 1, &zlp_payload).await;
+        let (wrte_okay, _) = read_adb_packet(&mut s1).await;
+        assert_eq!(wrte_okay.command, adb_cmd::A_OKAY);
+        let (echo_hdr, echo_payload) = read_adb_packet(&mut s1).await;
+        assert_eq!(echo_hdr.command, adb_cmd::A_WRTE);
+        assert_eq!(echo_payload, zlp_payload);
+    }
+
+    // Session 2: Reconnecting native `adb` client mints a fresh FastPathKind::Adb token cleanly!
+    {
+        let mut s2 = TcpStream::connect(adb_addr).await.expect("connect adb 2");
+        send_adb_packet(
+            &mut s2,
+            adb_cmd::A_CNXN,
+            0x0100_0001,
+            1024 * 1024,
+            b"host::reconnect\0",
+        )
+        .await;
+        let (cnxn_hdr2, cnxn_payload2) = read_adb_packet(&mut s2).await;
+        assert_eq!(cnxn_hdr2.command, adb_cmd::A_CNXN);
+        assert!(String::from_utf8_lossy(&cnxn_payload2).contains("TailCableMock"));
+    }
+
+    assert_eq!(adb_factory.opens.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *adb_factory.last_seen.lock().expect("lock"),
+        Some(("2-3".to_string(), 0x18d1, 0x4ee7))
+    );
+
+    // Seamless transition: `adb reboot bootloader` disconnects ADB ("2-3") and arrives as Fastboot ("1-3")
+    // -> must automatically switch from Zero-VM ADB fast-path to VHCI + USB/IP v1.1.1!
+    hp_tx
+        .send(HotplugEvent::Disconnected {
+            device_id: "dev-adb".into(),
+            last_known: Some(adb_enum),
+        })
+        .await
+        .expect("send disconnect");
+
+    let ev_reenum = tokio::time::timeout(Duration::from_secs(2), hook_rx.recv())
+        .await
+        .expect("reenum timeout")
+        .expect("reenum event");
+    assert!(matches!(ev_reenum, StickyAttachEvent::Reenumerating { .. }));
+
+    hp_tx
+        .send(HotplugEvent::Connected(fastboot_enum))
+        .await
+        .expect("send fastboot connect");
+
+    let fb_bridge_addr = match tokio::time::timeout(Duration::from_secs(2), hook_rx.recv())
+        .await
+        .expect("fastboot reattach timeout")
+        .expect("fastboot event")
+    {
+        StickyAttachEvent::Attached {
+            busid,
+            local_bridge_addr,
+            device,
+            vhci_handle,
+            ..
+        } => {
+            assert_eq!(busid, "1-3");
+            assert_eq!(device.inferred_mode, InferredDeviceMode::Fastboot);
+            assert!(
+                vhci_handle.is_some(),
+                "Fastboot re-enumeration must seamlessly hand off to VHCI / Micro-VM"
+            );
+            local_bridge_addr
+        }
+        other => panic!("expected Fastboot Attached event, got {other:?}"),
+    };
+    assert_eq!(vhci.attached_busids.lock().await.as_slice(), &["1-3"]);
+
+    // Verify Fastboot bridge serves raw USB/IP v1.1.1 OP_REQ_IMPORT cleanly.
+    let mut fb_sock = TcpStream::connect(fb_bridge_addr)
+        .await
+        .expect("connect fastboot usbip bridge");
+    write_op_request(&mut fb_sock, &OpRequest::import("1-3"))
+        .await
+        .expect("write fastboot import");
+    let fb_reply = read_op_reply(&mut fb_sock, &CodecLimits::default())
+        .await
+        .expect("read fastboot import reply");
+    assert!(matches!(
+        fb_reply,
+        OpReply::Import {
+            status: op_status::ST_OK,
+            device: Some(ref dev),
+        } if dev.id_vendor == 0x18d1 && dev.id_product == 0x4ee0
+    ));
+    drop(fb_sock);
+
+    let _ = IpcClient::call(
+        &client_ep,
+        IpcRequest::Detach {
+            attachment_id: attachment.attachment_id,
+        },
+    )
+    .await
+    .expect("detach");
+
+    client_services.shutdown().await;
+    host_services.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn adb_smartsocket_protocol_auto_register_disconnect_and_late_start_watcher() {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex as StdMutex;
+    use tokio::net::TcpListener;
+
+    use crate::control::FastPathGrant;
+    use crate::runtime::{
+        adb_server_connect, adb_server_disconnect, adb_server_list_devices,
+        adb_smartsocket_command, AdbFastPathBridgeHandle,
+    };
+
+    #[derive(Default)]
+    struct MockAdbServerState {
+        commands: Vec<String>,
+        devices: BTreeSet<String>,
+        fail_connect_reason: Option<String>,
+    }
+
+    struct MockAdbServer {
+        addr: SocketAddr,
+        state: Arc<StdMutex<MockAdbServerState>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl MockAdbServer {
+        async fn start_on(bind_addr: SocketAddr) -> Self {
+            let listener = TcpListener::bind(bind_addr).await.expect("bind mock adb");
+            let addr = listener.local_addr().expect("mock adb addr");
+            let state = Arc::new(StdMutex::new(MockAdbServerState::default()));
+            let task_state = Arc::clone(&state);
+
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let conn_state = Arc::clone(&task_state);
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let Ok(len_str) = std::str::from_utf8(&len_buf) else {
+                            return;
+                        };
+                        let Ok(cmd_len) = usize::from_str_radix(len_str, 16) else {
+                            return;
+                        };
+                        let mut cmd_buf = vec![0u8; cmd_len];
+                        if stream.read_exact(&mut cmd_buf).await.is_err() {
+                            return;
+                        }
+                        let cmd = String::from_utf8_lossy(&cmd_buf).into_owned();
+
+                        let (ok, body) = {
+                            let mut guard = conn_state.lock().expect("mock adb lock");
+                            guard.commands.push(cmd.clone());
+                            if cmd == "host:devices" {
+                                let listing: String = guard
+                                    .devices
+                                    .iter()
+                                    .map(|d| format!("{d}\tdevice\n"))
+                                    .collect();
+                                (true, listing)
+                            } else if let Some(target) = cmd.strip_prefix("host:connect:") {
+                                if let Some(reason) = guard.fail_connect_reason.take() {
+                                    (false, reason)
+                                } else {
+                                    guard.devices.insert(target.to_string());
+                                    (true, format!("connected to {target}"))
+                                }
+                            } else if let Some(target) = cmd.strip_prefix("host:disconnect:") {
+                                guard.devices.remove(target);
+                                (true, format!("disconnected {target}"))
+                            } else {
+                                (false, format!("unknown command '{cmd}'"))
+                            }
+                        };
+
+                        let status = if ok { "OKAY" } else { "FAIL" };
+                        let wire = format!("{status}{:04x}{body}", body.len());
+                        let _ = stream.write_all(wire.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            });
+
+            Self { addr, state, task }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.state.lock().expect("lock").commands.clone()
+        }
+
+        fn stop(self) {
+            self.task.abort();
+        }
+    }
+
+    // 1. Direct SmartSocket wire formatting & OKAY/FAIL parsing
+    let server = MockAdbServer::start_on(SocketAddr::from(([127, 0, 0, 1], 0))).await;
+    let fake_target = SocketAddr::from(([127, 0, 0, 1], 15599));
+
+    assert_eq!(
+        adb_server_list_devices(server.addr)
+            .await
+            .expect("empty devices"),
+        ""
+    );
+    let conn_msg = adb_server_connect(server.addr, fake_target)
+        .await
+        .expect("connect ok");
+    assert_eq!(conn_msg, format!("connected to {fake_target}"));
+    let listed = adb_server_list_devices(server.addr)
+        .await
+        .expect("listed devices");
+    assert!(listed.contains(&format!("{fake_target}\tdevice")));
+
+    let disc_msg = adb_server_disconnect(server.addr, fake_target)
+        .await
+        .expect("disconnect ok");
+    assert_eq!(disc_msg, format!("disconnected {fake_target}"));
+    assert_eq!(
+        adb_server_list_devices(server.addr)
+            .await
+            .expect("empty after disconnect"),
+        ""
+    );
+
+    // FAIL responses must surface descriptive error containing the ADB server's failure reason.
+    server.state.lock().expect("lock").fail_connect_reason =
+        Some("unable to connect to 127.0.0.1:15599".to_string());
+    let fail_err = adb_server_connect(server.addr, fake_target)
+        .await
+        .expect_err("expected FAIL error");
+    assert!(
+        fail_err
+            .to_string()
+            .contains("unable to connect to 127.0.0.1:15599"),
+        "unexpected error: {fail_err}"
+    );
+    let unknown_err = adb_smartsocket_command(server.addr, "host:bogus")
+        .await
+        .expect_err("unknown command must fail");
+    assert!(unknown_err.to_string().contains("unknown command"));
+
+    // Spin up a lightweight ControlServer/ControlClient over LocalMockTransport to drive AdbFastPathBridgeHandle.
+    let hub = MockMeshHub::new();
+    let host_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("ss-host"));
+    let client_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("ss-client"));
+    let dir = temp_test_dir("adb-smartsocket");
+    host_t
+        .start(MeshConfig::new("ss-host", dir.join("host")))
+        .await
+        .expect("start host");
+    client_t
+        .start(MeshConfig::new("ss-client", dir.join("client")))
+        .await
+        .expect("start client");
+    let leases = Arc::new(PortStickyLeaseManager::new(LeaseManagerConfig::default()));
+    let ctrl_server = ControlServer::start(
+        Arc::clone(&host_t) as Arc<dyn MeshTransport>,
+        Arc::clone(&leases),
+        35410,
+        ControlServerConfig::default(),
+    )
+    .await
+    .expect("start ctrl server");
+    let ctrl_client = Arc::new(
+        ControlClient::connect(client_t.as_ref(), "ss-host", 35410)
+            .await
+            .expect("connect ctrl client"),
+    );
+
+    let make_grant = || FastPathGrant {
+        slot_id: "2-3".into(),
+        kind: FastPathKind::Adb,
+        session_token: "tok-ss-1".into(),
+        data_port: 35400,
+    };
+
+    // 2. AdbFastPathBridgeHandle with running mock 5037: auto-connects on start and auto-disconnects on shutdown!
+    server.state.lock().expect("lock").commands.clear();
+    let bridge1 = AdbFastPathBridgeHandle::start_with_adb_server(
+        Arc::clone(&client_t) as Arc<dyn MeshTransport>,
+        Arc::clone(&ctrl_client),
+        "ss-host".into(),
+        "2-3".into(),
+        "2-3".into(),
+        make_grant(),
+        server.addr,
+        Duration::from_millis(40),
+        true,
+        false,
+    )
+    .await
+    .expect("start bridge1");
+    let addr1 = bridge1.local_addr();
+    let expected_connect1 = format!("host:connect:{addr1}");
+    let expected_disconnect1 = format!("host:disconnect:{addr1}");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if server.commands().contains(&expected_connect1) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "bridge1 did not auto-register with running mock 5037: {:?}",
+            server.commands()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    bridge1.shutdown().await;
+    assert!(
+        server.commands().contains(&expected_disconnect1),
+        "bridge1 shutdown must send host:disconnect: {:?}",
+        server.commands()
+    );
+    assert!(
+        !adb_server_list_devices(server.addr)
+            .await
+            .expect("list")
+            .contains(&addr1.to_string()),
+        "device must be removed from mock 5037 after shutdown"
+    );
+    server.stop();
+
+    // 3. Late-start 5037 watcher: start bridge BEFORE mock 5037 binds, verify automatic
+    //    registration once 5037 starts, NO spam after manual disconnect while 5037 stays up,
+    //    and automatic re-registration if 5037 stops & restarts!
+    let reserved_addr = {
+        let tmp = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("reserve port");
+        tmp.local_addr().expect("reserved addr")
+    };
+
+    let bridge2 = AdbFastPathBridgeHandle::start_with_adb_server(
+        Arc::clone(&client_t) as Arc<dyn MeshTransport>,
+        Arc::clone(&ctrl_client),
+        "ss-host".into(),
+        "2-3".into(),
+        "2-3".into(),
+        make_grant(),
+        reserved_addr,
+        Duration::from_millis(40),
+        true,
+        false,
+    )
+    .await
+    .expect("start bridge2 before 5037 exists");
+    let addr2 = bridge2.local_addr();
+    let expected_connect2 = format!("host:connect:{addr2}");
+    let expected_disconnect2 = format!("host:disconnect:{addr2}");
+
+    // Let watcher observe 5037 offline initially.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Now start mock 5037 (simulating user opening scrcpy / custom adb later).
+    let late_server1 = MockAdbServer::start_on(reserved_addr).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if late_server1.commands().contains(&expected_connect2) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "late-start watcher failed to register once mock 5037 came up: {:?}",
+            late_server1.commands()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // If user manually runs `adb disconnect` while 5037 stays alive, watcher must NOT fight them!
+    adb_server_disconnect(reserved_addr, addr2)
+        .await
+        .expect("manual disconnect");
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let connect_count = late_server1
+        .commands()
+        .iter()
+        .filter(|c| *c == &expected_connect2)
+        .count();
+    assert_eq!(
+        connect_count, 1,
+        "watcher must not spam host:connect while 5037 stays up after manual disconnect"
+    );
+
+    // If 5037 stops and restarts later, watcher resets and auto-registers again cleanly!
+    late_server1.stop();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let late_server2 = MockAdbServer::start_on(reserved_addr).await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if late_server2.commands().contains(&expected_connect2) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watcher failed to re-register after 5037 restart: {:?}",
+            late_server2.commands()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    bridge2.shutdown().await;
+    assert!(
+        late_server2.commands().contains(&expected_disconnect2),
+        "bridge2 shutdown must disconnect from restarted 5037"
+    );
+    late_server2.stop();
+
+    ctrl_client.close();
+    ctrl_server.shutdown().await;
+    let _ = client_t.shutdown().await;
+    let _ = host_t.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn bridge_bind_scope_vmnet_peer_filtering_and_reject_loop() {
+    use std::net::Ipv6Addr;
+
+    use crate::bridge::{is_allowed_bridge_peer, BridgeBindScope};
+
+    let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let mapped_loopback = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+    let vmnet_guest = IpAddr::V4(Ipv4Addr::new(192, 168, 64, 2));
+    let vmnet_gw = IpAddr::V4(Ipv4Addr::new(192, 168, 64, 1));
+    let mapped_vmnet = IpAddr::V6(Ipv4Addr::new(192, 168, 64, 2).to_ipv6_mapped());
+    let lan_other = IpAddr::V4(Ipv4Addr::new(192, 168, 9, 108));
+    let mapped_lan = IpAddr::V6(Ipv4Addr::new(192, 168, 9, 108).to_ipv6_mapped());
+    let corp_other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
+    let adjacent_subnet = IpAddr::V4(Ipv4Addr::new(192, 168, 65, 2));
+
+    // 1. LoopbackOnly allows loopback only, rejecting vmnet and LAN peers.
+    assert!(is_allowed_bridge_peer(
+        loopback_v4,
+        BridgeBindScope::LoopbackOnly
+    ));
+    assert!(is_allowed_bridge_peer(
+        loopback_v6,
+        BridgeBindScope::LoopbackOnly
+    ));
+    assert!(is_allowed_bridge_peer(
+        mapped_loopback,
+        BridgeBindScope::LoopbackOnly
+    ));
+    assert!(!is_allowed_bridge_peer(
+        vmnet_guest,
+        BridgeBindScope::LoopbackOnly
+    ));
+    assert!(!is_allowed_bridge_peer(
+        mapped_vmnet,
+        BridgeBindScope::LoopbackOnly
+    ));
+    assert!(!is_allowed_bridge_peer(
+        lan_other,
+        BridgeBindScope::LoopbackOnly
+    ));
+
+    // 2. LoopbackAndVmnet allows loopback + 192.168.64.0/24 (incl. IPv4-mapped IPv6),
+    //    and rejects arbitrary LAN / RFC1918 peers.
+    assert!(is_allowed_bridge_peer(
+        loopback_v4,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+    assert!(is_allowed_bridge_peer(
+        loopback_v6,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+    assert!(is_allowed_bridge_peer(
+        vmnet_guest,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+    assert!(is_allowed_bridge_peer(
+        vmnet_gw,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+    assert!(is_allowed_bridge_peer(
+        mapped_vmnet,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+    assert!(!is_allowed_bridge_peer(
+        lan_other,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+    assert!(!is_allowed_bridge_peer(
+        mapped_lan,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+    assert!(!is_allowed_bridge_peer(
+        corp_other,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+    assert!(!is_allowed_bridge_peer(
+        adjacent_subnet,
+        BridgeBindScope::LoopbackAndVmnet
+    ));
+
+    // 3. Real LoopbackAndVmnet bridge binds 0.0.0.0:<port>, exposes 127.0.0.1:<port>,
+    //    immediately drops rejected connections without tearing down the listener, and pumps
+    //    bidirectional bytes cleanly once an allowed peer connects.
+    let (client_end, mut host_end) = tokio::io::duplex(4096);
+    let host_echo = tokio::spawn(async move {
+        let mut buf = [0u8; 16];
+        let n = host_end.read(&mut buf).await.expect("host read");
+        assert_eq!(&buf[..n], b"usbip-vmnet-ok");
+        host_end.write_all(b"host-ack").await.expect("host write");
+        host_end.flush().await.expect("host flush");
+    });
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let filter_attempts = Arc::clone(&attempts);
+    let bridge = LoopbackBridge::bind_and_spawn_with_filter(
+        Box::new(client_end),
+        BridgeBindScope::LoopbackAndVmnet,
+        move |ip| {
+            let n = filter_attempts.fetch_add(1, Ordering::SeqCst);
+            // Reject the very first connection to exercise the unauthorized-peer drop & loop path,
+            // then enforce the real LoopbackAndVmnet allowlist on subsequent connections.
+            n > 0 && is_allowed_bridge_peer(ip, BridgeBindScope::LoopbackAndVmnet)
+        },
+    )
+    .await
+    .expect("bind scoped bridge");
+
+    assert_eq!(bridge.bind_scope(), BridgeBindScope::LoopbackAndVmnet);
+    assert!(
+        bridge.bound_addr().ip().is_unspecified(),
+        "LoopbackAndVmnet must bind 0.0.0.0 so vmnet gateway 192.168.64.1 reaches it, got {}",
+        bridge.bound_addr()
+    );
+    assert_eq!(bridge.local_addr().ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    assert_eq!(bridge.local_addr().port(), bridge.bound_addr().port());
+
+    // First (rejected) connection must close immediately without consuming the mesh stream.
+    let mut rejected = TcpStream::connect(bridge.local_addr())
+        .await
+        .expect("connect rejected peer");
+    let mut probe = [0u8; 8];
+    let read_res = tokio::time::timeout(Duration::from_secs(1), rejected.read(&mut probe))
+        .await
+        .expect("rejected peer must close promptly");
+    assert!(
+        matches!(read_res, Ok(0) | Err(_)),
+        "unauthorized peer must be dropped immediately, got {read_res:?}"
+    );
+    drop(rejected);
+
+    // Second (allowed) connection succeeds and exchanges bidirectional bytes cleanly.
+    let mut allowed = TcpStream::connect(bridge.local_addr())
+        .await
+        .expect("connect allowed peer");
+    allowed
+        .write_all(b"usbip-vmnet-ok")
+        .await
+        .expect("write allowed");
+    allowed.flush().await.expect("flush allowed");
+    let mut ack = [0u8; 8];
+    allowed.read_exact(&mut ack).await.expect("read ack");
+    assert_eq!(&ack, b"host-ack");
+    drop(allowed);
+
+    host_echo.await.expect("host echo task");
+    let stats = bridge.wait().await.expect("bridge stats");
+    assert_eq!(stats.local_to_remote_bytes, 14);
+    assert_eq!(stats.remote_to_local_bytes, 8);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }

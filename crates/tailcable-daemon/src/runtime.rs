@@ -4,37 +4,97 @@
 //! - `tailcable-sys` (`TopologyProvider`, `ClientVhciAdapter`, hotplug watcher)
 //! - Sticky client auto-reattach supervisor across USB2/USB3 re-enumeration.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use tailcable_net::{AsyncMeshStream, MeshNodeInfo, MeshTransport};
+use tailcable_net::{
+    AsyncMeshStream, HybridTransport, LanTransport, MeshNodeInfo, MeshTransport, TransportMode,
+};
 use tailcable_net_tsnet::TsnetTransport;
 use tailcable_proto::{
-    ClientCapabilities, DataStreamHandshake, HostPushEvent, PortAddress, ShareMode, SlotState,
-    UsbDeviceSummary,
+    write_data_handshake, ClientCapabilities, DataStreamHandshake, FastPathKind, HostPushEvent,
+    InferredDeviceMode, PortAddress, ShareMode, SlotState, UsbDeviceSummary,
 };
 use tailcable_sys::{
     compute_devid, default_topology_provider, AttachedPortHandle, ClientVhciAdapter,
     EnumeratedUsbDevice, HotplugEvent, TopologyProvider,
 };
 use tailcable_usbip::{
+    bridge_adb_stream_cancellable, open_adb_device_by_busid, AdbBridgeError, AdbUsbTransport,
     DeviceRegistry, NusbBackend, NusbBackendConfig, UsbDeviceBackend, UsbIpServerSession,
 };
-use tokio::sync::{broadcast, watch, RwLock};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{broadcast, watch, Mutex as AsyncMutex, RwLock};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::bridge::{
-    DataSessionContext, DataSessionHandler, LoopbackBridge, LoopbackBridgeHandle,
-    PrewarmedStreamPool,
+    BridgeBindScope, DataSessionContext, DataSessionHandler, LoopbackBridge, LoopbackBridgeHandle,
+    PrewarmedStreamPool, LOOPBACK_SOCKET_BUF_BYTES,
 };
 use crate::config::TailCableConfig;
-use crate::control::{evaluate_flash_warning, ControlClient};
+use crate::control::{evaluate_flash_warning, ControlClient, FastPathGrant};
 use crate::ipc::{LocalAttachmentInfo, LocalUsbDeviceInfo};
 use crate::lease::{PortStickyLeaseManager, PresentUsbDevice};
 use crate::{DaemonError, Result};
+
+/// Transport bundle produced by [`create_transport_for_config`], exposing both the
+/// unified [`MeshTransport`] and the optional [`LanTransport`] handle for LAN pairing RPCs.
+pub struct BuiltTransport {
+    pub transport: Arc<dyn MeshTransport>,
+    pub lan: Option<Arc<LanTransport>>,
+}
+
+/// Builds the appropriate transport stack (`Lan`, `Tailscale`, or `Hybrid`) for `config`.
+///
+/// - `TransportMode::Lan`: pure Gigabit LAN pairing transport (zero Tailscale startup).
+/// - `TransportMode::Tailscale`: embedded Tailscale/Headscale `TsnetTransport` only.
+/// - `TransportMode::Hybrid`: runs `LanTransport` immediately alongside `TsnetTransport`
+///   so local LAN pairing works even before Tailscale login completes.
+pub fn create_transport_for_config(config: &TailCableConfig) -> Result<BuiltTransport> {
+    config.validate()?;
+    match config.mode {
+        TransportMode::Lan => {
+            let lan = Arc::new(LanTransport::new(config.to_lan_config()));
+            Ok(BuiltTransport {
+                transport: Arc::clone(&lan) as Arc<dyn MeshTransport>,
+                lan: Some(lan),
+            })
+        }
+        TransportMode::Tailscale => {
+            let ts = Arc::new(TsnetTransport::new()) as Arc<dyn MeshTransport>;
+            Ok(BuiltTransport {
+                transport: ts,
+                lan: None,
+            })
+        }
+        TransportMode::Hybrid => {
+            let lan = Arc::new(LanTransport::new(config.to_lan_config()));
+            let ts = Arc::new(TsnetTransport::new()) as Arc<dyn MeshTransport>;
+            let hybrid = Arc::new(HybridTransport::new(Arc::clone(&lan), Some(ts)))
+                as Arc<dyn MeshTransport>;
+            Ok(BuiltTransport {
+                transport: hybrid,
+                lan: Some(lan),
+            })
+        }
+    }
+}
+
+/// Builds and starts the configured transport stack (`Lan`, `Tailscale`, or `Hybrid`).
+pub async fn create_and_start_transport_for_config(
+    config: &TailCableConfig,
+) -> Result<(BuiltTransport, MeshNodeInfo)> {
+    let built = create_transport_for_config(config)?;
+    let info = built.transport.start(config.to_mesh_config()).await?;
+    Ok((built, info))
+}
 
 /// Creates a production embedded Tailscale [`MeshTransport`] backed by `tailcable-net-tsnet`.
 pub fn create_tsnet_transport(config: &TailCableConfig) -> Result<Arc<dyn MeshTransport>> {
@@ -51,25 +111,105 @@ pub async fn create_and_start_tsnet_transport(
     Ok((transport, info))
 }
 
+/// Pluggable host-side factory opening an [`AdbUsbTransport`] for a shared USB device
+/// when serving a zero-VM [`FastPathKind::Adb`] data session.
+#[async_trait]
+pub trait AdbTransportFactory: Send + Sync {
+    async fn open_adb_transport(
+        &self,
+        busid: &str,
+        vid: u16,
+        pid: u16,
+    ) -> Result<Arc<dyn AdbUsbTransport>>;
+}
+
+/// Live cross-platform [`AdbTransportFactory`] opening physical Android ADB interfaces via `nusb`.
+#[derive(Debug, Default)]
+pub struct NusbAdbTransportFactory;
+
+impl NusbAdbTransportFactory {
+    /// Creates a new live `nusb`-backed [`AdbTransportFactory`].
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self)
+    }
+}
+
+#[async_trait]
+impl AdbTransportFactory for NusbAdbTransportFactory {
+    async fn open_adb_transport(
+        &self,
+        busid: &str,
+        vid: u16,
+        pid: u16,
+    ) -> Result<Arc<dyn AdbUsbTransport>> {
+        open_adb_device_by_busid(busid, vid, pid)
+            .await
+            .map_err(|err| DaemonError::UsbIp(err.to_string()))
+    }
+}
+
+struct AdbBusSlot {
+    /// Serializes exclusive USB ADB interface ownership per `busid` so reconnecting ADB
+    /// clients wait for the prior session to drop its `NusbAdbTransport` cleanly.
+    session_lock: Arc<AsyncMutex<()>>,
+    /// Cancellation token for the currently active ADB session on this `busid`, if any.
+    active_cancel: StdMutex<Option<CancellationToken>>,
+}
+
+impl AdbBusSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            session_lock: Arc::new(AsyncMutex::new(())),
+            active_cancel: StdMutex::new(None),
+        })
+    }
+}
+
 /// Host-side [`DataSessionHandler`] that serves authenticated `:32400` streams via
-/// [`tailcable_usbip::UsbIpServerSession`].
+/// [`tailcable_usbip::UsbIpServerSession`] (standard USB/IP v1.1.1) or via the pure-Rust
+/// zero-VM USB-ADB ↔ TCP-ADB bridge when `ctx.fast_path == Some(FastPathKind::Adb)`.
 ///
 /// Security invariant: each session is strictly scoped to the single `ctx.busid`
 /// authorized by the consumed one-time `session_token`, preventing a peer leased on
 /// one slot from importing another slot registered in the shared [`DeviceRegistry`].
 pub struct UsbIpDataHandler {
     registry: Arc<DeviceRegistry>,
+    adb_factory: Arc<dyn AdbTransportFactory>,
+    adb_slots: StdMutex<HashMap<String, Arc<AdbBusSlot>>>,
 }
 
 impl UsbIpDataHandler {
-    /// Creates a new `UsbIpDataHandler` backed by `registry`.
+    /// Creates a new `UsbIpDataHandler` backed by `registry` and live `nusb` ADB fast-path.
     pub fn new(registry: Arc<DeviceRegistry>) -> Arc<Self> {
-        Arc::new(Self { registry })
+        Self::with_adb_factory(registry, NusbAdbTransportFactory::new())
+    }
+
+    /// Creates a new `UsbIpDataHandler` with an injectable [`AdbTransportFactory`] (for tests).
+    pub fn with_adb_factory(
+        registry: Arc<DeviceRegistry>,
+        adb_factory: Arc<dyn AdbTransportFactory>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            registry,
+            adb_factory,
+            adb_slots: StdMutex::new(HashMap::new()),
+        })
     }
 
     /// Returns the underlying shared [`DeviceRegistry`].
     pub fn registry(&self) -> &Arc<DeviceRegistry> {
         &self.registry
+    }
+
+    fn adb_slot_for(&self, busid: &str) -> Arc<AdbBusSlot> {
+        let mut guard = self
+            .adb_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(busid.to_string())
+            .or_insert_with(AdbBusSlot::new)
+            .clone()
     }
 }
 
@@ -80,27 +220,74 @@ impl DataSessionHandler for UsbIpDataHandler {
         stream: Box<dyn AsyncMeshStream>,
         ctx: DataSessionContext,
     ) -> Result<()> {
-        if let Some(fast_path) = ctx.fast_path {
-            return Err(DaemonError::UsbIp(format!(
+        match ctx.fast_path {
+            Some(FastPathKind::Adb) => {
+                let (vid, pid) = self
+                    .registry
+                    .get(&ctx.busid)
+                    .map(|backend| {
+                        let dev = backend.usbip_device();
+                        (dev.id_vendor, dev.id_product)
+                    })
+                    .unwrap_or((0, 0));
+
+                let adb_slot = self.adb_slot_for(&ctx.busid);
+                let cancel = CancellationToken::new();
+                {
+                    let mut guard = adb_slot
+                        .active_cancel
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(prev) = guard.replace(cancel.clone()) {
+                        prev.cancel();
+                    }
+                }
+
+                // Wait for any previous ADB session on this busid to exit and drop its USB
+                // interface handle before opening the new transport.
+                let _session_guard = adb_slot.session_lock.lock().await;
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+
+                let usb_adb = self
+                    .adb_factory
+                    .open_adb_transport(&ctx.busid, vid, pid)
+                    .await?;
+                info!(
+                    peer = %ctx.peer.hostname,
+                    busid = %ctx.busid,
+                    vid = format_args!("{vid:04x}"),
+                    pid = format_args!("{pid:04x}"),
+                    "serving zero-VM native ADB fast-path session"
+                );
+                let res = bridge_adb_stream_cancellable(usb_adb, stream, cancel).await;
+                match res {
+                    Ok(()) | Err(AdbBridgeError::Cancelled) => Ok(()),
+                    Err(err) => Err(DaemonError::UsbIp(err.to_string())),
+                }
+            }
+            Some(other) => Err(DaemonError::UsbIp(format!(
                 "fast-path {:?} stream dispatched to USB/IP handler for busid '{}'",
-                fast_path, ctx.busid
-            )));
+                other, ctx.busid
+            ))),
+            None => {
+                let Some(backend) = self.registry.get(&ctx.busid) else {
+                    return Err(DaemonError::UsbIp(format!(
+                        "no USB/IP backend registered for authorized busid '{}'",
+                        ctx.busid
+                    )));
+                };
+
+                // Strictly scope the USB/IP session to the single authorized device so the peer
+                // cannot enumerate or import any other shared USB device on this host.
+                let session = UsbIpServerSession::single_device(backend);
+                session
+                    .serve(stream)
+                    .await
+                    .map_err(|err| DaemonError::UsbIp(err.to_string()))
+            }
         }
-
-        let Some(backend) = self.registry.get(&ctx.busid) else {
-            return Err(DaemonError::UsbIp(format!(
-                "no USB/IP backend registered for authorized busid '{}'",
-                ctx.busid
-            )));
-        };
-
-        // Strictly scope the USB/IP session to the single authorized device so the peer
-        // cannot enumerate or import any other shared USB device on this host.
-        let session = UsbIpServerSession::single_device(backend);
-        session
-            .serve(stream)
-            .await
-            .map_err(|err| DaemonError::UsbIp(err.to_string()))
     }
 }
 
@@ -472,6 +659,306 @@ pub struct StickyAttachConfig {
     pub derp_warn_rtt_ms: f32,
 }
 
+/// Optional runtime routing options for [`StickyAttachSupervisor::start_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StickyAttachOptions {
+    /// Route [`InferredDeviceMode::Adb`] devices over the zero-VM native ADB TCP fast-path
+    /// (`127.0.0.1:15555..15575`) instead of requiring a Linux Micro-VM / kernel VHCI driver.
+    pub prefer_adb_fastpath: bool,
+    /// When using the native ADB fast-path, run a best-effort non-blocking `adb connect` /
+    /// `adb disconnect` if the `adb` CLI binary is installed locally.
+    pub auto_adb_connect: bool,
+}
+
+/// Default TCP port for the local ADB SmartSocket server (`127.0.0.1:5037`).
+pub const DEFAULT_ADB_SERVER_PORT: u16 = 5037;
+/// First preferred local TCP port for zero-VM native ADB fast-path bridges (`adb connect`).
+pub const ADB_FASTPATH_PORT_START: u16 = 15555;
+/// Last preferred local TCP port before falling back to an ephemeral loopback port.
+pub const ADB_FASTPATH_PORT_END: u16 = 15575;
+/// Maximum age at which the pre-fetched initial fast-path token is reused directly before
+/// minting a fresh token via `ControlClient::request_fast_path`.
+const INITIAL_FASTPATH_TOKEN_MAX_AGE: Duration = Duration::from_secs(5);
+/// Timeout waiting for a superseded local ADB TCP session to exit cleanly on reconnect.
+const ADB_RECONNECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+/// Default timeout for direct ADB SmartSocket (`127.0.0.1:5037`) commands (`1.5s`).
+const ADB_SMARTSOCKET_CMD_TIMEOUT: Duration = Duration::from_millis(1_500);
+/// Fast timeout for periodic `host:devices` liveness checks against `127.0.0.1:5037`.
+const ADB_SMARTSOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(400);
+/// Default polling cadence for the late-start `127.0.0.1:5037` watcher.
+const ADB_SMARTSOCKET_WATCH_INTERVAL: Duration = Duration::from_secs(3);
+/// Maximum ADB SmartSocket response body length (256 KiB) to prevent unbounded allocation.
+const MAX_ADB_SMARTSOCKET_BODY_LEN: usize = 256 * 1024;
+
+/// Handle to a persistent client-side local ADB TCP listener (`127.0.0.1:15555..15575`)
+/// that bridges native `adb` connections to Host A via [`FastPathKind::Adb`] and auto-registers
+/// with the local ADB SmartSocket server (`127.0.0.1:5037`).
+pub(crate) struct AdbFastPathBridgeHandle {
+    local_addr: SocketAddr,
+    adb_server_addr: SocketAddr,
+    auto_adb_connect: bool,
+    allow_cli_fallback: bool,
+    shutdown: CancellationToken,
+    task: Option<JoinHandle<()>>,
+    watcher_task: Option<JoinHandle<()>>,
+}
+
+impl AdbFastPathBridgeHandle {
+    pub(crate) const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    async fn start(
+        transport: Arc<dyn MeshTransport>,
+        client: Arc<ControlClient>,
+        peer_addr: String,
+        slot_id: String,
+        busid: String,
+        initial_grant: FastPathGrant,
+        auto_adb_connect: bool,
+    ) -> Result<Self> {
+        Self::start_with_adb_server(
+            transport,
+            client,
+            peer_addr,
+            slot_id,
+            busid,
+            initial_grant,
+            default_adb_server_addr(),
+            ADB_SMARTSOCKET_WATCH_INTERVAL,
+            auto_adb_connect,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_with_adb_server(
+        transport: Arc<dyn MeshTransport>,
+        client: Arc<ControlClient>,
+        peer_addr: String,
+        slot_id: String,
+        busid: String,
+        initial_grant: FastPathGrant,
+        adb_server_addr: SocketAddr,
+        watch_interval: Duration,
+        auto_adb_connect: bool,
+        allow_cli_fallback: bool,
+    ) -> Result<Self> {
+        let listener = bind_adb_fastpath_listener()?;
+        let local_addr = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let task_shutdown = shutdown.clone();
+        let initial_issued_at = Instant::now();
+
+        let task = tokio::spawn(async move {
+            let mut cached_grant = Some((initial_grant, initial_issued_at));
+            let mut active_session: Option<(CancellationToken, JoinHandle<()>)> = None;
+
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = task_shutdown.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+
+                let (mut local_stream, remote_client) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if task_shutdown.is_cancelled() {
+                            break;
+                        }
+                        warn!(error = %err, "ADB fast-path local TCP accept failed");
+                        continue;
+                    }
+                };
+                let _ = local_stream.set_nodelay(true);
+
+                // ADB over USB is single-session; cleanly stop any prior bridged TCP session
+                // first so Host A releases the USB interface before the reconnect arrives.
+                if let Some((prev_cancel, mut prev_handle)) = active_session.take() {
+                    prev_cancel.cancel();
+                    if tokio::time::timeout(ADB_RECONNECT_DRAIN_TIMEOUT, &mut prev_handle)
+                        .await
+                        .is_err()
+                    {
+                        prev_handle.abort();
+                    }
+                }
+
+                let grant = match cached_grant.take() {
+                    Some((g, issued_at))
+                        if issued_at.elapsed() < INITIAL_FASTPATH_TOKEN_MAX_AGE =>
+                    {
+                        Ok(g)
+                    }
+                    _ => client.request_fast_path(&slot_id, FastPathKind::Adb).await,
+                };
+
+                let grant = match grant {
+                    Ok(g) => g,
+                    Err(err) => {
+                        warn!(
+                            slot_id = %slot_id,
+                            error = %err,
+                            "failed to obtain fresh ADB fast-path token for incoming TCP client"
+                        );
+                        continue;
+                    }
+                };
+
+                let mut mesh_stream = match transport.dial(&peer_addr, grant.data_port).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(
+                            peer = %peer_addr,
+                            port = grant.data_port,
+                            error = %err,
+                            "failed to dial Host Data Plane for ADB fast-path session"
+                        );
+                        continue;
+                    }
+                };
+
+                let hs = DataStreamHandshake::new_fast_path(
+                    grant.session_token,
+                    busid.clone(),
+                    FastPathKind::Adb,
+                );
+                if let Err(err) = write_data_handshake(&mut mesh_stream, &hs).await {
+                    warn!(
+                        busid = %busid,
+                        error = %err,
+                        "failed to write ADB fast-path handshake"
+                    );
+                    continue;
+                }
+
+                let session_cancel = task_shutdown.child_token();
+                let run_cancel = session_cancel.clone();
+                let busid_log = busid.clone();
+                let handle = tokio::spawn(async move {
+                    debug!(%remote_client, busid = %busid_log, "bridging local ADB TCP client over fast-path");
+                    let res = tokio::select! {
+                        biased;
+                        _ = run_cancel.cancelled() => Ok((0u64, 0u64)),
+                        copied = tokio::io::copy_bidirectional(&mut local_stream, &mut mesh_stream) => copied,
+                    };
+                    if let Err(err) = res {
+                        debug!(%remote_client, busid = %busid_log, error = %err, "ADB fast-path session ended");
+                    }
+                });
+                active_session = Some((session_cancel, handle));
+            }
+
+            if let Some((prev_cancel, mut prev_handle)) = active_session.take() {
+                prev_cancel.cancel();
+                if tokio::time::timeout(ADB_RECONNECT_DRAIN_TIMEOUT, &mut prev_handle)
+                    .await
+                    .is_err()
+                {
+                    prev_handle.abort();
+                }
+            }
+        });
+
+        let watcher_task = if auto_adb_connect {
+            let watcher_shutdown = shutdown.clone();
+            Some(tokio::spawn(async move {
+                run_adb_smartsocket_auto_register(
+                    adb_server_addr,
+                    local_addr,
+                    watch_interval,
+                    allow_cli_fallback,
+                    watcher_shutdown,
+                )
+                .await;
+            }))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            local_addr,
+            adb_server_addr,
+            auto_adb_connect,
+            allow_cli_fallback,
+            shutdown,
+            task: Some(task),
+            watcher_task,
+        })
+    }
+
+    pub(crate) async fn shutdown(mut self) {
+        self.shutdown.cancel();
+        if let Some(watcher) = self.watcher_task.take() {
+            let _ = watcher.await;
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        if self.auto_adb_connect {
+            match adb_server_disconnect(self.adb_server_addr, self.local_addr).await {
+                Ok(resp) => {
+                    debug!(
+                        server = %self.adb_server_addr,
+                        target = %self.local_addr,
+                        %resp,
+                        "disconnected ADB fast-path via direct SmartSocket"
+                    );
+                }
+                Err(DaemonError::Io(ref io_err))
+                    if matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::AddrNotAvailable
+                    ) =>
+                {
+                    // Local ADB server isn't running; skip CLI disconnect so we don't spawn a new daemon.
+                    debug!(
+                        server = %self.adb_server_addr,
+                        target = %self.local_addr,
+                        "ADB SmartSocket not listening on shutdown; nothing to disconnect"
+                    );
+                }
+                Err(err) => {
+                    debug!(
+                        server = %self.adb_server_addr,
+                        target = %self.local_addr,
+                        error = %err,
+                        "direct SmartSocket disconnect failed"
+                    );
+                    if self.allow_cli_fallback {
+                        spawn_adb_cli_best_effort("disconnect", self.local_addr);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AdbFastPathBridgeHandle {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(watcher) = self.watcher_task.take() {
+            watcher.abort();
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+enum ActiveClientTransport {
+    UsbIp {
+        bridge: LoopbackBridgeHandle,
+        vhci_handle: Option<AttachedPortHandle>,
+    },
+    AdbFastPath {
+        bridge: AdbFastPathBridgeHandle,
+    },
+}
+
 /// Running handle to a client-side [`StickyAttachSupervisor`].
 pub struct StickyAttachHandle {
     attachment_id: String,
@@ -528,15 +1015,29 @@ pub struct StickyAttachSupervisor;
 
 impl StickyAttachSupervisor {
     /// Connects to the remote Host Control Plane, acquires the lease, attaches any initially
-    /// present device, and spawns the background heartbeat & re-enumeration supervisor task.
+    /// present device over standard USB/IP, and spawns the background heartbeat & re-enumeration
+    /// supervisor task.
     pub async fn start(
         transport: Arc<dyn MeshTransport>,
         cfg: StickyAttachConfig,
         vhci: Option<Arc<dyn ClientVhciAdapter>>,
         hook: Option<Arc<dyn ClientAttachHook>>,
     ) -> Result<StickyAttachHandle> {
-        let client =
-            ControlClient::connect(transport.as_ref(), &cfg.peer_addr, cfg.control_port).await?;
+        Self::start_with_options(transport, cfg, vhci, hook, StickyAttachOptions::default()).await
+    }
+
+    /// Same as [`Self::start`], with explicit [`StickyAttachOptions`] (e.g. enabling zero-VM
+    /// native ADB fast-path routing on macOS or when no kernel VHCI driver is active).
+    pub async fn start_with_options(
+        transport: Arc<dyn MeshTransport>,
+        cfg: StickyAttachConfig,
+        vhci: Option<Arc<dyn ClientVhciAdapter>>,
+        hook: Option<Arc<dyn ClientAttachHook>>,
+        options: StickyAttachOptions,
+    ) -> Result<StickyAttachHandle> {
+        let client = Arc::new(
+            ControlClient::connect(transport.as_ref(), &cfg.peer_addr, cfg.control_port).await?,
+        );
         let mut event_rx = client
             .take_event_rx()
             .await
@@ -546,7 +1047,7 @@ impl StickyAttachSupervisor {
             platform: std::env::consts::OS.to_string(),
             supports_usbip: true,
             supports_fastpath_serial: cfg!(target_os = "macos"),
-            supports_fastpath_adb: cfg!(target_os = "macos"),
+            supports_fastpath_adb: options.prefer_adb_fastpath || cfg!(target_os = "macos"),
             sticky_reenumeration: cfg.sticky,
         };
 
@@ -567,49 +1068,37 @@ impl StickyAttachSupervisor {
             }
         }
 
-        let mut active_bridge: Option<LoopbackBridgeHandle> = None;
-        let mut active_vhci: Option<AttachedPortHandle> = None;
+        let mut active_transport: Option<ActiveClientTransport> = None;
 
         let (initial_local_addr, initial_state) = if let (Some(busid), Some(device), Some(token)) =
             (&acquired.busid, &acquired.device, &acquired.session_token)
         {
-            match LoopbackBridge::start_with_pool(
+            match attach_device_for_mode(
+                &transport,
+                &client,
                 &pool,
-                DataStreamHandshake::new(token.clone(), busid.clone()),
+                &vhci,
+                &cfg,
+                options,
+                busid,
+                device,
+                token.clone(),
             )
             .await
             {
-                Ok(bridge) => {
-                    let local_addr = bridge.local_addr();
-                    let vhci_handle = if let Some(adapter) = &vhci {
-                        match adapter
-                            .attach(local_addr, busid, devid_from_busid(busid), device.speed)
-                            .await
-                        {
-                            Ok(handle) => Some(handle),
-                            Err(err) => {
-                                let _ = bridge.shutdown().await;
-                                let _ = client.release_lease(&lease_id).await;
-                                return Err(err.into());
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
+                Ok((attached, local_addr, vhci_handle)) => {
                     if let Some(h) = &hook {
                         h.on_event(StickyAttachEvent::Attached {
                             slot_id: cfg.slot_id.clone(),
                             busid: busid.clone(),
                             local_bridge_addr: local_addr,
                             device: Box::new(device.clone()),
-                            vhci_handle: vhci_handle.clone(),
+                            vhci_handle,
                         })
                         .await;
                     }
 
-                    active_bridge = Some(bridge);
-                    active_vhci = vhci_handle;
+                    active_transport = Some(attached);
                     (Some(local_addr), SlotState::Attached)
                 }
                 Err(err) => {
@@ -644,7 +1133,7 @@ impl StickyAttachSupervisor {
             heartbeat_tick.tick().await;
 
             let mut lease_still_active = true;
-            let mut had_attached = active_bridge.is_some();
+            let mut had_attached = active_transport.is_some();
 
             loop {
                 tokio::select! {
@@ -668,7 +1157,7 @@ impl StickyAttachSupervisor {
                                 reason,
                                 grace_ms,
                             }) if ev_lease == lease_id => {
-                                detach_active_transport(&vhci, &mut active_vhci, &mut active_bridge).await;
+                                detach_active_transport(&vhci, &mut active_transport).await;
                                 {
                                     let mut guard = task_snapshot.write().await;
                                     guard.state = SlotState::Reenumerating;
@@ -703,7 +1192,7 @@ impl StickyAttachSupervisor {
                                 if !cfg.sticky && had_attached {
                                     continue;
                                 }
-                                detach_active_transport(&vhci, &mut active_vhci, &mut active_bridge).await;
+                                detach_active_transport(&vhci, &mut active_transport).await;
 
                                 if data_port != active_data_port {
                                     active_data_port = data_port;
@@ -715,39 +1204,20 @@ impl StickyAttachSupervisor {
                                     );
                                 }
 
-                                match LoopbackBridge::start_with_pool(
+                                match attach_device_for_mode(
+                                    &transport,
+                                    &client,
                                     &pool,
-                                    DataStreamHandshake::new(session_token, busid.clone()),
+                                    &vhci,
+                                    &cfg,
+                                    options,
+                                    &busid,
+                                    &device,
+                                    session_token,
                                 )
                                 .await
                                 {
-                                    Ok(bridge) => {
-                                        let local_addr = bridge.local_addr();
-                                        let vhci_handle = if let Some(adapter) = &vhci {
-                                            match adapter
-                                                .attach(
-                                                    local_addr,
-                                                    &busid,
-                                                    devid_from_busid(&busid),
-                                                    device.speed,
-                                                )
-                                                .await
-                                            {
-                                                Ok(handle) => Some(handle),
-                                                Err(err) => {
-                                                    warn!(
-                                                        busid = %busid,
-                                                        error = %err,
-                                                        "VHCI reattach failed after re-enumeration"
-                                                    );
-                                                    let _ = bridge.shutdown().await;
-                                                    continue;
-                                                }
-                                            }
-                                        } else {
-                                            None
-                                        };
-
+                                    Ok((attached, local_addr, vhci_handle)) => {
                                         {
                                             let mut guard = task_snapshot.write().await;
                                             guard.state = SlotState::Attached;
@@ -761,20 +1231,20 @@ impl StickyAttachSupervisor {
                                                 busid,
                                                 local_bridge_addr: local_addr,
                                                 device: Box::new(device),
-                                                vhci_handle: vhci_handle.clone(),
+                                                vhci_handle,
                                             })
                                             .await;
                                         }
 
-                                        active_bridge = Some(bridge);
-                                        active_vhci = vhci_handle;
+                                        active_transport = Some(attached);
                                         had_attached = true;
                                     }
                                     Err(err) => {
                                         warn!(
                                             busid = %busid,
+                                            mode = %device.inferred_mode,
                                             error = %err,
-                                            "failed to establish loopback bridge on SlotDeviceReady"
+                                            "failed to attach device on SlotDeviceReady"
                                         );
                                     }
                                 }
@@ -785,7 +1255,7 @@ impl StickyAttachSupervisor {
                                 reason,
                             }) if ev_lease == lease_id => {
                                 lease_still_active = false;
-                                detach_active_transport(&vhci, &mut active_vhci, &mut active_bridge).await;
+                                detach_active_transport(&vhci, &mut active_transport).await;
                                 {
                                     let mut guard = task_snapshot.write().await;
                                     guard.state = SlotState::Available;
@@ -824,7 +1294,7 @@ impl StickyAttachSupervisor {
                 }
             }
 
-            detach_active_transport(&vhci, &mut active_vhci, &mut active_bridge).await;
+            detach_active_transport(&vhci, &mut active_transport).await;
             if lease_still_active {
                 let _ = client.release_lease(&lease_id).await;
             }
@@ -840,17 +1310,484 @@ impl StickyAttachSupervisor {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn attach_device_for_mode(
+    transport: &Arc<dyn MeshTransport>,
+    client: &Arc<ControlClient>,
+    pool: &Arc<PrewarmedStreamPool>,
+    vhci: &Option<Arc<dyn ClientVhciAdapter>>,
+    cfg: &StickyAttachConfig,
+    options: StickyAttachOptions,
+    busid: &str,
+    device: &UsbDeviceSummary,
+    usbip_token: String,
+) -> Result<(
+    ActiveClientTransport,
+    SocketAddr,
+    Option<AttachedPortHandle>,
+)> {
+    if options.prefer_adb_fastpath && device.inferred_mode == InferredDeviceMode::Adb {
+        let initial_grant = client
+            .request_fast_path(&cfg.slot_id, FastPathKind::Adb)
+            .await?;
+        let bridge = AdbFastPathBridgeHandle::start(
+            Arc::clone(transport),
+            Arc::clone(client),
+            cfg.peer_addr.clone(),
+            cfg.slot_id.clone(),
+            busid.to_string(),
+            initial_grant,
+            options.auto_adb_connect,
+        )
+        .await?;
+        let local_addr = bridge.local_addr();
+        info!(
+            slot_id = %cfg.slot_id,
+            busid = %busid,
+            %local_addr,
+            "attached ADB device via zero-VM native ADB fast-path"
+        );
+        return Ok((
+            ActiveClientTransport::AdbFastPath { bridge },
+            local_addr,
+            None,
+        ));
+    }
+
+    let bridge_scope = if cfg!(target_os = "macos") && vhci.is_some() {
+        BridgeBindScope::LoopbackAndVmnet
+    } else {
+        BridgeBindScope::LoopbackOnly
+    };
+    let bridge = LoopbackBridge::start_with_pool_scoped(
+        pool,
+        DataStreamHandshake::new(usbip_token, busid.to_string()),
+        bridge_scope,
+    )
+    .await?;
+    let local_addr = bridge.local_addr();
+    let vhci_handle = if let Some(adapter) = vhci {
+        match adapter
+            .attach(local_addr, busid, devid_from_busid(busid), device.speed)
+            .await
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let _ = bridge.shutdown().await;
+                return Err(err.into());
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok((
+        ActiveClientTransport::UsbIp {
+            bridge,
+            vhci_handle: vhci_handle.clone(),
+        },
+        local_addr,
+        vhci_handle,
+    ))
+}
+
 async fn detach_active_transport(
     vhci: &Option<Arc<dyn ClientVhciAdapter>>,
-    active_vhci: &mut Option<AttachedPortHandle>,
-    active_bridge: &mut Option<LoopbackBridgeHandle>,
+    active_transport: &mut Option<ActiveClientTransport>,
 ) {
-    if let (Some(adapter), Some(handle)) = (vhci, active_vhci.take()) {
-        if let Err(err) = adapter.detach(&handle).await {
-            warn!(rhport = handle.rhport, busid = %handle.busid, error = %err, "VHCI detach failed");
+    match active_transport.take() {
+        Some(ActiveClientTransport::UsbIp {
+            bridge,
+            vhci_handle,
+        }) => {
+            if let (Some(adapter), Some(handle)) = (vhci, vhci_handle) {
+                if let Err(err) = adapter.detach(&handle).await {
+                    warn!(
+                        rhport = handle.rhport,
+                        busid = %handle.busid,
+                        error = %err,
+                        "VHCI detach failed"
+                    );
+                }
+            }
+            let _ = bridge.shutdown().await;
+        }
+        Some(ActiveClientTransport::AdbFastPath { bridge }) => {
+            bridge.shutdown().await;
+        }
+        None => {}
+    }
+}
+
+fn bind_adb_fastpath_listener() -> Result<TcpListener> {
+    for port in ADB_FASTPATH_PORT_START..=ADB_FASTPATH_PORT_END {
+        match bind_loopback_tcp_port(port) {
+            Ok(listener) => return Ok(listener),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
         }
     }
-    if let Some(bridge) = active_bridge.take() {
-        let _ = bridge.shutdown().await;
+    Ok(bind_loopback_tcp_port(0)?)
+}
+
+fn bind_loopback_tcp_port(port: u16) -> std::io::Result<TcpListener> {
+    let socket = TcpSocket::new_v4()?;
+    if let Err(err) = socket.set_recv_buffer_size(LOOPBACK_SOCKET_BUF_BYTES) {
+        debug!(error = %err, "unable to tune ADB fast-path SO_RCVBUF");
+    }
+    if let Err(err) = socket.set_send_buffer_size(LOOPBACK_SOCKET_BUF_BYTES) {
+        debug!(error = %err, "unable to tune ADB fast-path SO_SNDBUF");
+    }
+    socket.bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
+    socket.listen(16)
+}
+
+/// Locates a local `adb` CLI binary across `PATH`, Homebrew, and standard Android SDK paths.
+pub fn find_adb_binary() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "adb.exe" } else { "adb" };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.as_os_str().is_empty() {
+                candidates.push(dir.join(bin_name));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/adb"));
+        candidates.push(PathBuf::from("/usr/local/bin/adb"));
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            candidates.push(home.join("Library/Android/sdk/platform-tools/adb"));
+            candidates.push(home.join("Android/Sdk/platform-tools/adb"));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            candidates
+                .push(PathBuf::from(local_app_data).join("Android\\Sdk\\platform-tools\\adb.exe"));
+        }
+    }
+
+    for env_key in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+        if let Some(root) = std::env::var_os(env_key) {
+            if !root.is_empty() {
+                candidates.push(PathBuf::from(root).join("platform-tools").join(bin_name));
+            }
+        }
+    }
+
+    candidates.into_iter().find(|path| is_executable_file(path))
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn spawn_adb_cli_best_effort(subcommand: &'static str, addr: SocketAddr) {
+    let Some(adb_bin) = find_adb_binary() else {
+        debug!(subcommand, %addr, "adb CLI not found; skipping automatic adb {subcommand}");
+        return;
+    };
+    tokio::spawn(async move {
+        let target = addr.to_string();
+        let fut = tokio::process::Command::new(&adb_bin)
+            .args([subcommand, &target])
+            .output();
+        match tokio::time::timeout(Duration::from_secs(4), fut).await {
+            Ok(Ok(out)) if out.status.success() => {
+                debug!(
+                    adb = %adb_bin.display(),
+                    subcommand,
+                    %addr,
+                    stdout = %String::from_utf8_lossy(&out.stdout).trim(),
+                    "auto adb command completed"
+                );
+            }
+            Ok(Ok(out)) => {
+                debug!(
+                    adb = %adb_bin.display(),
+                    subcommand,
+                    %addr,
+                    code = ?out.status.code(),
+                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                    "auto adb command returned non-zero status (best-effort)"
+                );
+            }
+            Ok(Err(err)) => {
+                debug!(
+                    adb = %adb_bin.display(),
+                    subcommand,
+                    %addr,
+                    error = %err,
+                    "failed to spawn best-effort adb command"
+                );
+            }
+            Err(_) => {
+                debug!(adb = %adb_bin.display(), subcommand, %addr, "best-effort adb command timed out");
+            }
+        }
+    });
+}
+
+// ============================================================================
+// Pure-Rust ADB SmartSocket (127.0.0.1:5037) Client & Late-Start Watcher
+// ============================================================================
+
+/// Returns the local ADB SmartSocket server address (`127.0.0.1:5037` by default, or
+/// `127.0.0.1:$ANDROID_ADB_SERVER_PORT` when set to a valid non-zero port).
+pub fn default_adb_server_addr() -> SocketAddr {
+    let port = std::env::var("ANDROID_ADB_SERVER_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_ADB_SERVER_PORT);
+    SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// Sends a single length-prefixed command over the ADB SmartSocket protocol (`{:04x}{cmd}`)
+/// to `server_addr` with a `1.5s` timeout, returning the UTF-8 payload on `OKAY` or a
+/// descriptive error on `FAIL` / I/O failure.
+pub async fn adb_smartsocket_command(server_addr: SocketAddr, cmd: &str) -> Result<String> {
+    adb_smartsocket_command_with_timeout(server_addr, cmd, ADB_SMARTSOCKET_CMD_TIMEOUT).await
+}
+
+/// Timeout-configurable variant of [`adb_smartsocket_command`].
+pub async fn adb_smartsocket_command_with_timeout(
+    server_addr: SocketAddr,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<String> {
+    if cmd.len() > 0xffff {
+        return Err(DaemonError::InvalidConfig(format!(
+            "ADB SmartSocket command length {} exceeds 65535 bytes",
+            cmd.len()
+        )));
+    }
+
+    let wire_req = format!("{:04x}{cmd}", cmd.len());
+    let fut = async move {
+        let mut stream = TcpStream::connect(server_addr).await?;
+        let _ = stream.set_nodelay(true);
+        stream.write_all(wire_req.as_bytes()).await?;
+        stream.flush().await?;
+
+        let mut status = [0u8; 4];
+        stream.read_exact(&mut status).await?;
+
+        match &status {
+            b"OKAY" => read_adb_smartsocket_optional_body(&mut stream).await,
+            b"FAIL" => {
+                let reason = read_adb_smartsocket_optional_body(&mut stream)
+                    .await
+                    .unwrap_or_else(|_| "unknown ADB server failure".to_string());
+                Err(DaemonError::UsbIp(format!(
+                    "ADB server rejected '{cmd}': {reason}"
+                )))
+            }
+            other => Err(DaemonError::UsbIp(format!(
+                "unexpected ADB SmartSocket status '{}'",
+                String::from_utf8_lossy(other)
+            ))),
+        }
+    };
+
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        DaemonError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("ADB SmartSocket command '{cmd}' to {server_addr} timed out"),
+        ))
+    })?
+}
+
+async fn read_adb_smartsocket_optional_body(stream: &mut TcpStream) -> Result<String> {
+    let mut len_hex = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        let n = stream.read(&mut len_hex[filled..]).await?;
+        if n == 0 {
+            return if filled == 0 {
+                Ok(String::new())
+            } else {
+                Err(DaemonError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated ADB SmartSocket length header",
+                )))
+            };
+        }
+        filled += n;
+    }
+
+    let len_str = std::str::from_utf8(&len_hex).map_err(|_| {
+        DaemonError::UsbIp("non-UTF-8 length prefix in ADB SmartSocket response".to_string())
+    })?;
+    let body_len = usize::from_str_radix(len_str, 16).map_err(|_| {
+        DaemonError::UsbIp(format!(
+            "invalid hex length prefix '{len_str}' in ADB SmartSocket response"
+        ))
+    })?;
+    if body_len > MAX_ADB_SMARTSOCKET_BODY_LEN {
+        return Err(DaemonError::UsbIp(format!(
+            "ADB SmartSocket response length {body_len} exceeds limit {MAX_ADB_SMARTSOCKET_BODY_LEN}"
+        )));
+    }
+    if body_len == 0 {
+        return Ok(String::new());
+    }
+
+    let mut body = vec![0u8; body_len];
+    stream.read_exact(&mut body).await?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+/// Lists devices currently tracked by the ADB server at `server_addr` (`host:devices`).
+pub async fn adb_server_list_devices(server_addr: SocketAddr) -> Result<String> {
+    adb_smartsocket_command(server_addr, "host:devices").await
+}
+
+/// Registers a TCP ADB endpoint `target` with the ADB server at `server_addr` (`host:connect:<target>`).
+pub async fn adb_server_connect(server_addr: SocketAddr, target: SocketAddr) -> Result<String> {
+    adb_smartsocket_command(server_addr, &format!("host:connect:{target}")).await
+}
+
+/// Unregisters a TCP ADB endpoint `target` from the ADB server at `server_addr` (`host:disconnect:<target>`).
+pub async fn adb_server_disconnect(server_addr: SocketAddr, target: SocketAddr) -> Result<String> {
+    adb_smartsocket_command(server_addr, &format!("host:disconnect:{target}")).await
+}
+
+fn adb_devices_lists_target(devices_output: &str, target: SocketAddr) -> bool {
+    let needle = target.to_string();
+    devices_output
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some(needle.as_str()))
+}
+
+async fn run_adb_smartsocket_auto_register(
+    adb_server_addr: SocketAddr,
+    local_addr: SocketAddr,
+    watch_interval: Duration,
+    allow_cli_fallback: bool,
+    shutdown: CancellationToken,
+) {
+    let mut registered_while_server_up = false;
+
+    // 1. Immediate direct registration attempt against running ADB SmartSocket (e.g. scrcpy / Android Studio).
+    let initial_res = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return,
+        res = adb_server_connect(adb_server_addr, local_addr) => res,
+    };
+
+    match initial_res {
+        Ok(resp) => {
+            info!(
+                server = %adb_server_addr,
+                target = %local_addr,
+                %resp,
+                "auto-registered ADB fast-path via direct SmartSocket"
+            );
+            registered_while_server_up = true;
+        }
+        Err(err) => {
+            debug!(
+                server = %adb_server_addr,
+                target = %local_addr,
+                error = %err,
+                "direct ADB SmartSocket not available on attach; trying CLI fallback & watching for late start"
+            );
+            if allow_cli_fallback {
+                spawn_adb_cli_best_effort("connect", local_addr);
+            }
+        }
+    }
+
+    // 2. Late-start / restart watcher: checks every `watch_interval` (3s in production) whether
+    //    `127.0.0.1:5037` has come online since last failure and registers once per server uptime.
+    let mut tick = tokio::time::interval(watch_interval.max(Duration::from_millis(20)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Consume the immediate tick since we just ran the startup attempt above.
+    tick.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = tick.tick() => {
+                let devices_res = tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break,
+                    res = adb_smartsocket_command_with_timeout(
+                        adb_server_addr,
+                        "host:devices",
+                        ADB_SMARTSOCKET_POLL_TIMEOUT,
+                    ) => res,
+                };
+
+                match devices_res {
+                    Ok(devices_output) => {
+                        if !registered_while_server_up {
+                            if adb_devices_lists_target(&devices_output, local_addr) {
+                                registered_while_server_up = true;
+                            } else {
+                                let connect_res = tokio::select! {
+                                    biased;
+                                    _ = shutdown.cancelled() => break,
+                                    res = adb_server_connect(adb_server_addr, local_addr) => res,
+                                };
+                                match connect_res {
+                                    Ok(resp) => {
+                                        info!(
+                                            server = %adb_server_addr,
+                                            target = %local_addr,
+                                            %resp,
+                                            "auto-registered ADB fast-path after SmartSocket server came online"
+                                        );
+                                        registered_while_server_up = true;
+                                    }
+                                    Err(err) => {
+                                        debug!(
+                                            server = %adb_server_addr,
+                                            target = %local_addr,
+                                            error = %err,
+                                            "late ADB SmartSocket connect attempt failed"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        // ADB server is down or restarted; allow fresh registration once it returns.
+                        registered_while_server_up = false;
+                    }
+                }
+            }
+        }
     }
 }

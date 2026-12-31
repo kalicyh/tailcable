@@ -13,14 +13,15 @@ use tokio::sync::mpsc;
 use tracing::{debug, info};
 
 use crate::linux_sysfs::{
-    decode_op_rep_import, encode_op_req_import, find_free_rhport, format_vhci_attach,
-    format_vhci_detach, read_vhci_status_dir, resolve_companion_ports_in_sysfs,
-    validate_op_rep_import_header, OP_REP_IMPORT_BODY_LEN,
+    decode_op_rep_import, encode_op_req_import, evaluate_linux_usbfs_check,
+    evaluate_linux_vhci_check, find_free_rhport, format_vhci_attach, format_vhci_detach,
+    read_vhci_status_dir, resolve_companion_ports_in_sysfs, validate_op_rep_import_header,
+    OP_REP_IMPORT_BODY_LEN,
 };
 use crate::nusb_topo::NusbTopologyProvider;
 use crate::{
     AttachedPortHandle, AttachedPortInfo, ClientVhciAdapter, DoctorCheck, DoctorReport,
-    DoctorStatus, EnumeratedUsbDevice, HotplugEvent, HubSpeed, PhysicalSlotId, Result, SysError,
+    EnumeratedUsbDevice, HotplugEvent, HubSpeed, PhysicalSlotId, Result, SysError,
     TopologyProvider, UsbSpeed, VhciBackendKind,
 };
 
@@ -245,69 +246,17 @@ impl ClientVhciAdapter for LinuxVhciAdapter {
 // Linux Doctor Checks
 // ============================================================================
 
-struct VhciSysfsDoctorCheck {
-    vhci_dir: PathBuf,
-}
-
-impl DoctorCheck for VhciSysfsDoctorCheck {
-    fn name(&self) -> &'static str {
-        "linux.vhci_hcd"
-    }
-
-    fn check(&self) -> DoctorReport {
-        let status_path = self.vhci_dir.join("status");
-        let attach_path = self.vhci_dir.join("attach");
-        if !status_path.exists() {
-            return DoctorReport {
-                name: self.name().to_string(),
-                status: DoctorStatus::Fail,
-                summary: format!("{} not found (vhci_hcd module not loaded)", status_path.display()),
-                remediation: Some(
-                    "Load the USB/IP virtual host controller module: `sudo modprobe vhci-hcd` (and add `vhci-hcd` to /etc/modules-load.d/tailcable.conf).".to_string(),
-                ),
-            };
-        }
-
-        let writable = fs::OpenOptions::new()
-            .write(true)
-            .open(&attach_path)
-            .is_ok();
-        if writable {
-            DoctorReport {
-                name: self.name().to_string(),
-                status: DoctorStatus::Ok,
-                summary: format!("vhci_hcd loaded and {} is writable", attach_path.display()),
-                remediation: None,
-            }
-        } else {
-            DoctorReport {
-                name: self.name().to_string(),
-                status: DoctorStatus::Warn,
-                summary: format!("vhci_hcd is loaded, but {} requires elevated privileges", attach_path.display()),
-                remediation: Some(
-                    "Run `tailcable` daemon with CAP_SYS_ADMIN / root, or grant group write permissions to /sys/devices/platform/vhci_hcd.0/{attach,detach}.".to_string(),
-                ),
-            }
-        }
-    }
-}
-
 struct DevBusUsbDoctorCheck;
 
 impl DoctorCheck for DevBusUsbDoctorCheck {
     fn name(&self) -> &'static str {
-        "linux.dev_bus_usb"
+        "linux.host.usbfs_perms"
     }
 
     fn check(&self) -> DoctorReport {
         let root = Path::new("/dev/bus/usb");
         if !root.exists() {
-            return DoctorReport {
-                name: self.name().to_string(),
-                status: DoctorStatus::Fail,
-                summary: "/dev/bus/usb does not exist".to_string(),
-                remediation: Some("Verify Linux usbfs/devtmpfs is mounted.".to_string()),
-            };
+            return evaluate_linux_usbfs_check(false, 0, 0);
         }
 
         let mut total_nodes = 0usize;
@@ -330,36 +279,38 @@ impl DoctorCheck for DevBusUsbDoctorCheck {
             }
         }
 
-        if total_nodes == 0 || writable_nodes > 0 {
-            DoctorReport {
-                name: self.name().to_string(),
-                status: DoctorStatus::Ok,
-                summary: format!(
-                    "/dev/bus/usb accessible ({writable_nodes}/{total_nodes} device nodes writable)"
-                ),
-                remediation: None,
-            }
-        } else {
-            DoctorReport {
-                name: self.name().to_string(),
-                status: DoctorStatus::Warn,
-                summary: format!(
-                    "none of the {total_nodes} USB device nodes in /dev/bus/usb are writable by current user"
-                ),
-                remediation: Some(
-                    "Install a udev rule in /etc/udev/rules.d/70-tailcable-usb.rules: `SUBSYSTEM==\"usb\", MODE=\"0660\", GROUP=\"plugdev\"`, add yourself to `plugdev`, and run `sudo udevadm control --reload-rules && sudo udevadm trigger`.".to_string(),
-                ),
-            }
-        }
+        evaluate_linux_usbfs_check(true, total_nodes, writable_nodes)
+    }
+}
+
+struct VhciSysfsDoctorCheck {
+    vhci_dir: PathBuf,
+}
+
+impl DoctorCheck for VhciSysfsDoctorCheck {
+    fn name(&self) -> &'static str {
+        "linux.client.vhci_hcd"
+    }
+
+    fn check(&self) -> DoctorReport {
+        let status_path = self.vhci_dir.join("status");
+        let attach_path = self.vhci_dir.join("attach");
+        let status_exists = status_path.exists();
+        let attach_writable = status_exists
+            && fs::OpenOptions::new()
+                .write(true)
+                .open(&attach_path)
+                .is_ok();
+        evaluate_linux_vhci_check(&status_path, &attach_path, status_exists, attach_writable)
     }
 }
 
 /// Returns all Linux-specific [`DoctorCheck`] instances.
 pub fn doctor_checks() -> Vec<Box<dyn DoctorCheck>> {
     vec![
+        Box::new(DevBusUsbDoctorCheck),
         Box::new(VhciSysfsDoctorCheck {
             vhci_dir: PathBuf::from(DEFAULT_VHCI_SYSFS_DIR),
         }),
-        Box::new(DevBusUsbDoctorCheck),
     ]
 }

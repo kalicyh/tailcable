@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/bin/*": "bin/",
+      "resources/scripts/*": "scripts/",
+      "resources/vm/*": "vm/"
+    }
+  }
+}

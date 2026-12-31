@@ -1,6 +1,9 @@
-//! Embedded mesh transport abstraction (`MeshTransport`) and deterministic
-//! loopback mock implementation (`LocalMockTransport`) for TailCable.
+//! Embedded mesh transport abstraction (`MeshTransport`), authenticated LAN
+//! pairing transport (`LanTransport`), hybrid LAN+Tailscale router
+//! (`HybridTransport`), and deterministic loopback mock (`LocalMockTransport`).
 
+pub mod hybrid;
+pub mod lan;
 pub mod mock;
 
 use std::net::{IpAddr, SocketAddr};
@@ -10,6 +13,13 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
+pub use hybrid::HybridTransport;
+pub use lan::{
+    LanConfig, LanDiscoveredPeer, LanPairingCode, LanTransport, OutgoingLanPairInfo, PairedLanPeer,
+    PendingLanPairRequest, DEFAULT_LAN_DISCOVERY_PORT, DEFAULT_LAN_PAIR_PORT,
+    LAN_CONFIRM_PAIR_TIMEOUT, LAN_DISCOVERY_STALE_TTL, LAN_MULTICAST_ADDR, LAN_PAIRING_CODE_TTL,
+    LAN_PAIRING_MAX_ATTEMPTS,
+};
 pub use mock::{LocalMockTransport, MockMeshHub, MockMeshListener};
 
 /// Result alias for `tailcable-net` operations.
@@ -41,6 +51,12 @@ pub enum NetError {
 
     #[error("operation timed out: {0}")]
     Timeout(String),
+
+    #[error("authentication failed: {0}")]
+    AuthFailed(String),
+
+    #[error("pairing rejected: {0}")]
+    PairingFailed(String),
 
     #[error("mesh backend error: {0}")]
     Backend(String),
@@ -122,25 +138,45 @@ pub struct MeshStatus {
     pub peers: Vec<MeshPeer>,
 }
 
-/// Active transport path between two Tailnet peers.
+/// Transport mode controlling whether TailCable operates over local LAN pairing,
+/// embedded Tailscale/Headscale, or both concurrently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    /// Local-area network discovery & 6-digit PIN pairing only (zero Tailscale login required).
+    Lan,
+    /// Embedded Tailscale / Headscale mesh only.
+    Tailscale,
+    /// Runs LAN transport immediately alongside Tailscale (prefers LAN direct for paired peers).
+    #[default]
+    Hybrid,
+}
+
+/// Active transport path between two Tailnet or LAN peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkPath {
-    /// Direct encrypted peer-to-peer UDP/WireGuard path.
+    /// Direct encrypted peer-to-peer WireGuard path over Tailnet.
     Direct(SocketAddr),
+    /// Direct Gigabit LAN path over authenticated local TCP (no Tailscale login required).
+    LanDirect(SocketAddr),
     /// Relayed through a DERP server region (higher latency; may warrant flashing warning).
     DerpRelay { region: String },
 }
 
 impl LinkPath {
     pub const fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct(_))
+        matches!(self, Self::Direct(_) | Self::LanDirect(_))
+    }
+
+    pub const fn is_lan_direct(&self) -> bool {
+        matches!(self, Self::LanDirect(_))
     }
 
     pub fn derp_region(&self) -> Option<&str> {
         match self {
             Self::DerpRelay { region } => Some(region.as_str()),
-            Self::Direct(_) => None,
+            Self::Direct(_) | Self::LanDirect(_) => None,
         }
     }
 }

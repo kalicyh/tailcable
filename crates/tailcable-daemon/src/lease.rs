@@ -119,6 +119,11 @@ pub enum TokenValidationError {
     PeerMismatch,
     #[error("session token does not authorize busid '{0}'")]
     BusIdMismatch(String),
+    #[error("session token fast-path mismatch: token authorizes {expected:?}, handshake requested {requested:?}")]
+    FastPathMismatch {
+        expected: Option<FastPathKind>,
+        requested: Option<FastPathKind>,
+    },
     #[error("lease associated with session token is no longer active")]
     LeaseInactive,
 }
@@ -832,7 +837,8 @@ impl PortStickyLeaseManager {
         notifications
     }
 
-    /// Validates and atomically consumes a single-use, peer-bound, TTL-enforced session token.
+    /// Validates and atomically consumes a single-use, peer-bound, TTL-enforced session token
+    /// without enforcing a specific [`FastPathKind`] expectation.
     pub fn consume_session_token(
         &self,
         token: &str,
@@ -842,11 +848,47 @@ impl PortStickyLeaseManager {
         self.consume_session_token_at(token, busid, peer, Instant::now())
     }
 
+    /// Validates and atomically consumes a single-use session token, enforcing that the token's
+    /// bound [`FastPathKind`] matches `requested_fast_path` (so USB/IP tokens cannot be elevated
+    /// to fast-path streams and vice versa).
+    pub fn consume_session_token_for(
+        &self,
+        token: &str,
+        busid: &str,
+        requested_fast_path: Option<FastPathKind>,
+        peer: &PeerIdentity,
+    ) -> Result<ConsumedSessionToken, TokenValidationError> {
+        self.consume_session_token_for_at(token, busid, requested_fast_path, peer, Instant::now())
+    }
+
     /// Deterministic clock variant of [`Self::consume_session_token`].
     pub fn consume_session_token_at(
         &self,
         token: &str,
         busid: &str,
+        peer: &PeerIdentity,
+        now: Instant,
+    ) -> Result<ConsumedSessionToken, TokenValidationError> {
+        self.consume_session_token_internal(token, busid, None, peer, now)
+    }
+
+    /// Deterministic clock variant of [`Self::consume_session_token_for`].
+    pub fn consume_session_token_for_at(
+        &self,
+        token: &str,
+        busid: &str,
+        requested_fast_path: Option<FastPathKind>,
+        peer: &PeerIdentity,
+        now: Instant,
+    ) -> Result<ConsumedSessionToken, TokenValidationError> {
+        self.consume_session_token_internal(token, busid, Some(requested_fast_path), peer, now)
+    }
+
+    fn consume_session_token_internal(
+        &self,
+        token: &str,
+        busid: &str,
+        check_fast_path: Option<Option<FastPathKind>>,
         peer: &PeerIdentity,
         now: Instant,
     ) -> Result<ConsumedSessionToken, TokenValidationError> {
@@ -866,6 +908,15 @@ impl PortStickyLeaseManager {
 
         if record.busid != busid {
             return Err(TokenValidationError::BusIdMismatch(busid.to_string()));
+        }
+
+        if let Some(requested_fast_path) = check_fast_path {
+            if record.fast_path != requested_fast_path {
+                return Err(TokenValidationError::FastPathMismatch {
+                    expected: record.fast_path,
+                    requested: requested_fast_path,
+                });
+            }
         }
 
         // Verify the underlying lease is still active and not expired.

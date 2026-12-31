@@ -238,17 +238,20 @@ pub fn resolve_macos_companions(
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use nusb::{MaybeFuture, UsbControllerType};
     use tokio::sync::mpsc;
 
     use super::{resolve_macos_companions, CompanionCalibrationMap, MacOsBusDescriptor};
-    use crate::macos_vm::{default_vm_dir, detect_available_runtimes, VmRuntime};
+    use crate::macos_vm::{
+        detect_available_runtimes, detect_bundled_vm_dir, find_binary_in_path,
+        resolve_vm_image_paths, VmRuntime,
+    };
     use crate::nusb_topo::NusbTopologyProvider;
     use crate::{
-        DoctorCheck, DoctorReport, DoctorStatus, EnumeratedUsbDevice, HotplugEvent, PhysicalSlotId,
-        Result, TopologyProvider,
+        DoctorCheck, DoctorReport, DoctorRole, DoctorStatus, EnumeratedUsbDevice, HotplugEvent,
+        PhysicalSlotId, Result, TopologyProvider,
     };
 
     /// Default calibration map file location on macOS (`~/.config/tailcable/companion_ports.json`).
@@ -333,22 +336,26 @@ mod platform {
 
     impl DoctorCheck for MacOsIoKitUsbDoctorCheck {
         fn name(&self) -> &'static str {
-            "macos.iokit_usb"
+            "macos.host.iokit_usb"
         }
 
         fn check(&self) -> DoctorReport {
             match NusbTopologyProvider::enumerate_devices() {
                 Ok(devs) => DoctorReport {
                     name: self.name().to_string(),
+                    role: DoctorRole::HostShare,
+                    optional: false,
                     status: DoctorStatus::Ok,
                     summary: format!(
-                        "IOKit USB enumeration accessible ({} device(s) visible; Host A sharing & zero-VM UART/ADB fast-path ready)",
+                        "IOKit USB access ready ({} device(s) visible) — sharing local phones and dev-boards to Windows/Linux works natively with zero extra drivers or VM",
                         devs.len()
                     ),
                     remediation: None,
                 },
                 Err(e) => DoctorReport {
                     name: self.name().to_string(),
+                    role: DoctorRole::HostShare,
+                    optional: false,
                     status: DoctorStatus::Fail,
                     summary: format!("IOKit USB enumeration failed: {e}"),
                     remediation: Some(
@@ -359,22 +366,73 @@ mod platform {
         }
     }
 
+    struct MacOsFastPathDoctorCheck;
+
+    impl DoctorCheck for MacOsFastPathDoctorCheck {
+        fn name(&self) -> &'static str {
+            "macos.client.fastpath"
+        }
+
+        fn check(&self) -> DoctorReport {
+            if Path::new("/dev/ptmx").exists() {
+                DoctorReport {
+                    name: self.name().to_string(),
+                    role: DoctorRole::ClientReceive,
+                    optional: false,
+                    status: DoctorStatus::Ok,
+                    summary: "Native zero-VM UART serial PTY (/tmp/tailcable-tty-*) & ADB TCP forwarding ready".to_string(),
+                    remediation: None,
+                }
+            } else {
+                DoctorReport {
+                    name: self.name().to_string(),
+                    role: DoctorRole::ClientReceive,
+                    optional: false,
+                    status: DoctorStatus::Warn,
+                    summary: "/dev/ptmx unavailable; ADB TCP forwarding works natively, but zero-VM UART serial PTY cannot open pseudo-terminals".to_string(),
+                    remediation: Some(
+                        "Ensure the process is not restricted from accessing /dev/ptmx.".to_string(),
+                    ),
+                }
+            }
+        }
+    }
+
     struct MacOsMicroVmRuntimeDoctorCheck;
 
     impl DoctorCheck for MacOsMicroVmRuntimeDoctorCheck {
         fn name(&self) -> &'static str {
-            "macos.microvm_runtime"
+            "macos.client.microvm_runtime"
         }
 
         fn check(&self) -> DoctorReport {
+            let bundled_dir = detect_bundled_vm_dir();
+            if let (Some(bdir), Some(vfkit_path)) = (&bundled_dir, find_binary_in_path("vfkit")) {
+                if vfkit_path.starts_with(bdir) {
+                    return DoctorReport {
+                        name: self.name().to_string(),
+                        role: DoctorRole::ClientReceive,
+                        optional: true,
+                        status: DoctorStatus::Ok,
+                        summary: format!(
+                            "Bundled vfkit Micro-VM runtime ready ({}) — offline remote Fastboot/DFU/EDL flashing works out of the box",
+                            vfkit_path.display()
+                        ),
+                        remediation: None,
+                    };
+                }
+            }
+
             let available = detect_available_runtimes();
             if !available.is_empty() {
                 let names: Vec<&str> = available.iter().map(VmRuntime::binary_name).collect();
                 DoctorReport {
                     name: self.name().to_string(),
+                    role: DoctorRole::ClientReceive,
+                    optional: true,
                     status: DoctorStatus::Ok,
                     summary: format!(
-                        "Micro-VM runtime available: {} (preferred: {})",
+                        "Micro-VM runtime available: {} (preferred: {}) — full-protocol remote Fastboot/DFU/EDL flashing ready",
                         names.join(", "),
                         available[0].display_name()
                     ),
@@ -383,10 +441,12 @@ mod platform {
             } else {
                 DoctorReport {
                     name: self.name().to_string(),
+                    role: DoctorRole::ClientReceive,
+                    optional: true,
                     status: DoctorStatus::Warn,
-                    summary: "No Linux Micro-VM runtime detected (`vfkit`, `orbctl`, or `limactl`). Zero-VM UART PTY & ADB fast-path work natively; full-protocol fastboot/DFU/EDL client mode needs a Micro-VM.".to_string(),
+                    summary: "No Linux Micro-VM runtime detected (`vfkit`, `orbctl`, or `limactl`). Optional: only needed when flashing remote Fastboot/DFU/EDL devices directly from macOS.".to_string(),
                     remediation: Some(
-                        "Install vfkit (recommended lightweight Apple Virtualization.framework runner): `brew install vfkit` (or fallback: `brew install lima` / `brew install --cask orbstack`).".to_string(),
+                        "Use the bundled TailCable.app (includes vfkit offline) or install vfkit via Homebrew: `brew install vfkit`.".to_string(),
                     ),
                 }
             }
@@ -397,35 +457,42 @@ mod platform {
 
     impl DoctorCheck for MacOsMicroVmImageDoctorCheck {
         fn name(&self) -> &'static str {
-            "macos.microvm_image"
+            "macos.client.microvm_image"
         }
 
         fn check(&self) -> DoctorReport {
-            let vm_dir = default_vm_dir();
-            let arch = if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "x86_64"
-            };
-            let kernel = vm_dir.join(format!("vmlinux-{arch}"));
-            let initramfs = vm_dir.join(format!("initramfs-{arch}.cpio.gz"));
+            let (kernel, initramfs, is_bundled) = resolve_vm_image_paths();
+            let dir_display = kernel
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| kernel.display().to_string());
             if kernel.is_file() && initramfs.is_file() {
+                let summary = if is_bundled {
+                    format!(
+                        "Bundled offline Linux kernel (vhci_hcd) & flashing initramfs ready in {dir_display}"
+                    )
+                } else {
+                    format!("vfkit kernel & initramfs present in {dir_display}")
+                };
                 DoctorReport {
                     name: self.name().to_string(),
+                    role: DoctorRole::ClientReceive,
+                    optional: true,
                     status: DoctorStatus::Ok,
-                    summary: format!("vfkit kernel & initramfs present in {}", vm_dir.display()),
+                    summary,
                     remediation: None,
                 }
             } else {
                 DoctorReport {
                     name: self.name().to_string(),
+                    role: DoctorRole::ClientReceive,
+                    optional: true,
                     status: DoctorStatus::Warn,
                     summary: format!(
-                        "vfkit Micro-VM kernel/initramfs not built yet in {}",
-                        vm_dir.display()
+                        "vfkit Micro-VM kernel/initramfs not installed yet in {dir_display} (optional: only needed for remote Fastboot/DFU/EDL flashing from macOS)"
                     ),
                     remediation: Some(
-                        "Run `./scripts/build-macos-microvm.sh` to build the minimal Linux kernel (CONFIG_USBIP_VHCI_HCD=y) and Alpine initramfs.".to_string(),
+                        "Use the bundled TailCable.app (includes prebuilt ARM64 kernel + initramfs offline) or run `scripts/fetch-macos-vm-bundle.sh`.".to_string(),
                     ),
                 }
             }
@@ -436,6 +503,7 @@ mod platform {
     pub fn doctor_checks() -> Vec<Box<dyn DoctorCheck>> {
         vec![
             Box::new(MacOsIoKitUsbDoctorCheck),
+            Box::new(MacOsFastPathDoctorCheck),
             Box::new(MacOsMicroVmRuntimeDoctorCheck),
             Box::new(MacOsMicroVmImageDoctorCheck),
         ]
@@ -582,5 +650,32 @@ mod tests {
             let slot = provider.resolve_physical_slot(dev);
             assert!(slot.matches_port(&dev.bus_id, &dev.port_chain));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_doctor_separates_host_and_client_roles() {
+        use crate::{DoctorRole, DoctorStatus};
+
+        let reports: Vec<_> = doctor_checks().into_iter().map(|c| c.check()).collect();
+        assert_eq!(reports.len(), 4);
+
+        assert_eq!(reports[0].name, "macos.host.iokit_usb");
+        assert_eq!(reports[0].role, DoctorRole::HostShare);
+        assert!(!reports[0].optional);
+        assert_eq!(reports[0].status, DoctorStatus::Ok);
+
+        assert_eq!(reports[1].name, "macos.client.fastpath");
+        assert_eq!(reports[1].role, DoctorRole::ClientReceive);
+        assert!(!reports[1].optional);
+        assert_eq!(reports[1].status, DoctorStatus::Ok);
+
+        assert_eq!(reports[2].name, "macos.client.microvm_runtime");
+        assert_eq!(reports[2].role, DoctorRole::ClientReceive);
+        assert!(reports[2].optional);
+
+        assert_eq!(reports[3].name, "macos.client.microvm_image");
+        assert_eq!(reports[3].role, DoctorRole::ClientReceive);
+        assert!(reports[3].optional);
     }
 }

@@ -67,6 +67,9 @@ pub enum Commands {
     /// Detach an active remote USB attachment.
     Detach(DetachArgs),
 
+    /// Discover nearby LAN computers and manage 1-click or 6-digit PIN LAN pairing.
+    Lan(LanArgs),
+
     /// Manage the macOS lightweight Linux Micro-VM (`vfkit` / `orbctl` / `limactl`).
     Vm(VmArgs),
 
@@ -80,15 +83,39 @@ pub enum Commands {
     Doctor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TransportModeArg {
+    /// Local Gigabit LAN auto-discovery & pairing only (zero Tailscale login required).
+    Lan,
+    /// Embedded Tailscale / Headscale mesh only.
+    Tailscale,
+    /// Runs LAN immediately alongside Tailscale (prefers LAN direct for paired peers).
+    Hybrid,
+}
+
+impl From<TransportModeArg> for tailcable_daemon::TransportMode {
+    fn from(value: TransportModeArg) -> Self {
+        match value {
+            TransportModeArg::Lan => Self::Lan,
+            TransportModeArg::Tailscale => Self::Tailscale,
+            TransportModeArg::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
 #[derive(Debug, Args, Clone)]
 pub struct UpArgs {
-    /// Node hostname advertised on the Tailnet (e.g. `lab-host-a`).
+    /// Node hostname advertised on the LAN / Tailnet (e.g. `lab-host-a`).
     #[arg(long)]
     pub hostname: Option<String>,
 
-    /// Persistent directory for Tailnet node keys and local daemon state.
+    /// Persistent directory for node keys, paired LAN peers, and local daemon state.
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
+
+    /// Network transport mode (`lan`, `tailscale`, or `hybrid`; default: `hybrid`).
+    #[arg(long, value_enum)]
+    pub mode: Option<TransportModeArg>,
 
     /// Tailscale or Headscale pre-authentication key (`tskey-...`).
     #[arg(long, env = "TS_AUTHKEY", hide_env_values = true)]
@@ -106,13 +133,21 @@ pub struct UpArgs {
     #[arg(long)]
     pub no_vhci: bool,
 
-    /// Override Control Plane RPC Tailnet TCP port (default: 32410).
+    /// Override Control Plane RPC TCP port (default: 32410).
     #[arg(long)]
     pub control_port: Option<u16>,
 
-    /// Override USB/IP Data Plane Tailnet TCP port (default: 32400).
+    /// Override USB/IP Data Plane TCP port (default: 32400).
     #[arg(long)]
     pub data_port: Option<u16>,
+
+    /// Override UDP port for LAN multicast/broadcast discovery (`0` disables discovery; default: 32411).
+    #[arg(long)]
+    pub lan_discovery_port: Option<u16>,
+
+    /// Override TCP port for LAN 1-click & 6-digit PIN pairing (default: 32412).
+    #[arg(long)]
+    pub lan_pair_port: Option<u16>,
 }
 
 #[derive(Debug, Args, Clone)]
@@ -204,6 +239,57 @@ impl AttachArgs {
 pub struct DetachArgs {
     /// Active attachment identifier (e.g. `lab-host-a/1-2.3`).
     pub attachment_id: String,
+}
+
+#[derive(Debug, Args, Clone)]
+pub struct LanArgs {
+    #[command(subcommand)]
+    pub command: LanCommands,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+pub enum LanCommands {
+    /// List nearby discovered LAN computers, paired LAN peers, local LAN IPs, and pending requests.
+    Discover,
+
+    /// List pending incoming 1-click pairing requests and any active outgoing confirmation code.
+    Pending,
+
+    /// Request 1-click LAN pairing with a nearby computer (zero PIN typing; awaits remote approval).
+    Request {
+        /// Remote hostname, node ID, IP, or `ip:port` (e.g. `Win11-PC` or `192.168.1.42`).
+        target: String,
+    },
+
+    /// Approve an incoming 1-click LAN pairing request by `request_id`.
+    Approve {
+        /// Pending request identifier returned by `tailcable lan pending` or `tailcable lan discover`.
+        request_id: String,
+    },
+
+    /// Reject an incoming 1-click LAN pairing request by `request_id`.
+    Reject {
+        /// Pending request identifier returned by `tailcable lan pending` or `tailcable lan discover`.
+        request_id: String,
+    },
+
+    /// Generate a 6-digit LAN pairing PIN (headless CLI / server fallback; 5-minute TTL).
+    Code,
+
+    /// Pair with a remote computer using its 6-digit LAN pairing PIN (headless fallback).
+    Pair {
+        /// Remote hostname, node ID, IP, or `ip:port`.
+        target: String,
+        /// 6-digit pairing PIN shown on the remote computer.
+        #[arg(long)]
+        code: String,
+    },
+
+    /// Unpair a previously paired LAN computer by `node_id`.
+    Unpair {
+        /// Paired LAN peer `node_id`.
+        node_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

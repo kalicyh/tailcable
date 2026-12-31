@@ -241,19 +241,36 @@ impl ControlFrame {
 
 /// Short framed prelude transmitted at the start of a `:32400` Data Plane stream
 /// to authenticate a one-time lease `session_token` and select the target `busid`
-/// immediately before raw USB/IP v1.1.1 bytes begin flowing.
+/// immediately before raw USB/IP v1.1.1 (or native fast-path) bytes begin flowing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataStreamHandshake {
     pub session_token: String,
     pub busid: String,
+    /// Optional native zero-VM fast-path protocol (`None` = standard USB/IP v1.1.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_path: Option<FastPathKind>,
 }
 
 impl DataStreamHandshake {
-    /// Creates a new `DataStreamHandshake`.
+    /// Creates a standard USB/IP `DataStreamHandshake` (`fast_path: None`).
     pub fn new(session_token: impl Into<String>, busid: impl Into<String>) -> Self {
         Self {
             session_token: session_token.into(),
             busid: busid.into(),
+            fast_path: None,
+        }
+    }
+
+    /// Creates a native zero-VM fast-path `DataStreamHandshake` (e.g. [`FastPathKind::Adb`]).
+    pub fn new_fast_path(
+        session_token: impl Into<String>,
+        busid: impl Into<String>,
+        kind: FastPathKind,
+    ) -> Self {
+        Self {
+            session_token: session_token.into(),
+            busid: busid.into(),
+            fast_path: Some(kind),
         }
     }
 

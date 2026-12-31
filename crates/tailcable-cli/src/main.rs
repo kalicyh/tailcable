@@ -42,11 +42,11 @@ mod tests {
     use clap::Parser;
     use tailcable_daemon::{
         DataSessionContext, DataSessionHandler, IpcClient, IpcEndpoint, IpcRequest, IpcResponse,
-        LocalUsbDeviceInfo, TailCableConfig, TailCableDaemon,
+        LanConfig, LocalUsbDeviceInfo, TailCableConfig, TailCableDaemon, TransportMode,
     };
     use tailcable_net::{
-        LinkPath, LinkQuality, LocalMockTransport, MeshConfig, MeshNodeInfo, MeshTransport,
-        MockMeshHub,
+        LanTransport, LinkPath, LinkQuality, LocalMockTransport, MeshConfig, MeshNodeInfo,
+        MeshTransport, MockMeshHub,
     };
     use tailcable_proto::{
         InferredDeviceMode, PhysicalSlotId, PortAddress, ShareMode, UsbDeviceSummary, UsbSpeed,
@@ -54,12 +54,14 @@ mod tests {
 
     use crate::cli::{
         parse_port_spec, parse_remote_target, parse_vid_pid, resolve_ipc_endpoint, Cli, Commands,
-        FastpathCommands, RemoteCommands, VmCommands, VmRuntimeArg,
+        FastpathCommands, LanCommands, RemoteCommands, TransportModeArg, VmCommands, VmRuntimeArg,
     };
     use crate::commands::{
-        build_share_request, build_up_started_info, run_attach, run_detach, run_down, run_list,
-        run_peers, run_remote, run_share, run_status, run_unshare,
+        apply_up_overrides, build_share_request, build_up_started_info, run_attach, run_detach,
+        run_down, run_lan, run_list, run_peers, run_remote, run_share, run_status, run_unshare,
     };
+    use crate::output::{format_doctor_human, format_link_path, format_six_digit_code};
+    use tailcable_sys::{DoctorReport, DoctorRole, DoctorStatus};
 
     struct NoopDataHandler;
 
@@ -160,16 +162,77 @@ mod tests {
     }
 
     #[test]
+    fn doctor_human_and_json_output_separate_host_and_client_roles() {
+        let reports = vec![
+            DoctorReport {
+                name: "macos.host.iokit_usb".to_string(),
+                role: DoctorRole::HostShare,
+                optional: false,
+                status: DoctorStatus::Ok,
+                summary: "IOKit USB access ready".to_string(),
+                remediation: None,
+            },
+            DoctorReport {
+                name: "macos.client.fastpath".to_string(),
+                role: DoctorRole::ClientReceive,
+                optional: false,
+                status: DoctorStatus::Ok,
+                summary: "Native zero-VM UART & ADB ready".to_string(),
+                remediation: None,
+            },
+            DoctorReport {
+                name: "macos.client.microvm_runtime".to_string(),
+                role: DoctorRole::ClientReceive,
+                optional: true,
+                status: DoctorStatus::Warn,
+                summary: "No Linux Micro-VM runtime detected".to_string(),
+                remediation: Some("brew install vfkit".to_string()),
+            },
+        ];
+
+        let rendered = format_doctor_human(&reports);
+        let host_idx = rendered.find("Host Share (A -> B)").unwrap();
+        let client_idx = rendered.find("Client Receive (B <- A)").unwrap();
+        let iokit_idx = rendered.find("macos.host.iokit_usb").unwrap();
+        let fastpath_idx = rendered.find("macos.client.fastpath").unwrap();
+        let vm_idx = rendered
+            .find("macos.client.microvm_runtime (optional)")
+            .unwrap();
+
+        assert!(host_idx < iokit_idx);
+        assert!(iokit_idx < client_idx);
+        assert!(client_idx < fastpath_idx);
+        assert!(fastpath_idx < vm_idx);
+        assert!(rendered.contains("Fix: brew install vfkit"));
+        assert!(!rendered.contains("\nCommon\n"));
+
+        let json_val = serde_json::to_value(&reports).unwrap();
+        let arr = json_val.as_array().unwrap();
+        assert_eq!(arr[0]["role"], "host_share");
+        assert_eq!(arr[0]["optional"], false);
+        assert_eq!(arr[1]["role"], "client_receive");
+        assert_eq!(arr[1]["optional"], false);
+        assert_eq!(arr[2]["role"], "client_receive");
+        assert_eq!(arr[2]["optional"], true);
+    }
+
+    #[test]
     fn clap_parses_all_subcommands_cleanly() {
         let up = Cli::try_parse_from([
             "tailcable",
             "up",
             "--hostname",
             "lab-host-a",
+            "--mode",
+            "lan",
             "--control-url",
             "https://hs.example.com",
             "--auth-key",
             "tskey-test",
+            "--lan-discovery-port",
+            "32411",
+            "--lan-pair-port",
+            "32412",
             "--ephemeral",
             "--no-vhci",
         ])
@@ -177,13 +240,76 @@ mod tests {
         match up.command {
             Commands::Up(args) => {
                 assert_eq!(args.hostname.as_deref(), Some("lab-host-a"));
+                assert_eq!(args.mode, Some(TransportModeArg::Lan));
                 assert_eq!(args.control_url.as_deref(), Some("https://hs.example.com"));
                 assert_eq!(args.auth_key.as_deref(), Some("tskey-test"));
+                assert_eq!(args.lan_discovery_port, Some(32411));
+                assert_eq!(args.lan_pair_port, Some(32412));
                 assert!(args.ephemeral);
                 assert!(args.no_vhci);
+                let applied = apply_up_overrides(TailCableConfig::default(), &args);
+                assert_eq!(applied.mode, TransportMode::Lan);
+                assert_eq!(applied.lan_discovery_port, 32411);
+                assert_eq!(applied.lan_pair_port, 32412);
             }
             other => panic!("expected Up, got {other:?}"),
         }
+
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "lan", "discover"])
+                .unwrap()
+                .command,
+            Commands::Lan(l) if matches!(l.command, LanCommands::Discover)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "lan", "pending"])
+                .unwrap()
+                .command,
+            Commands::Lan(l) if matches!(l.command, LanCommands::Pending)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "lan", "request", "Win11-PC"])
+                .unwrap()
+                .command,
+            Commands::Lan(l) if matches!(l.command, LanCommands::Request { ref target } if target == "Win11-PC")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "lan", "approve", "req-1"])
+                .unwrap()
+                .command,
+            Commands::Lan(l) if matches!(l.command, LanCommands::Approve { ref request_id } if request_id == "req-1")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "lan", "reject", "req-2"])
+                .unwrap()
+                .command,
+            Commands::Lan(l) if matches!(l.command, LanCommands::Reject { ref request_id } if request_id == "req-2")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "lan", "code"])
+                .unwrap()
+                .command,
+            Commands::Lan(l) if matches!(l.command, LanCommands::Code)
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "lan", "pair", "192.168.1.42:32412", "--code", "482917"])
+                .unwrap()
+                .command,
+            Commands::Lan(l) if matches!(l.command, LanCommands::Pair { ref target, ref code } if target == "192.168.1.42:32412" && code == "482917")
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tailcable", "lan", "unpair", "lan-node-1"])
+                .unwrap()
+                .command,
+            Commands::Lan(l) if matches!(l.command, LanCommands::Unpair { ref node_id } if node_id == "lan-node-1")
+        ));
+        assert_eq!(format_six_digit_code("482917"), "482 917");
+        assert_eq!(
+            format_link_path(Some(&LinkPath::LanDirect(
+                "192.168.1.42:32410".parse().unwrap()
+            ))),
+            "LAN Direct (192.168.1.42:32410)"
+        );
 
         let share = Cli::try_parse_from([
             "tailcable",
@@ -517,5 +643,175 @@ mod tests {
         host_services.shutdown().await;
         client_transport.shutdown().await.unwrap();
         host_transport.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn e2e_cli_lan_1click_and_pin_pairing_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Start Node A and Node B on loopback with ephemeral pairing ports and discovery disabled.
+        let lan_a = Arc::new(LanTransport::new(LanConfig {
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            control_port: 33410,
+            data_port: 33400,
+            discovery_port: 0,
+            pair_port: 0,
+            enable_discovery: false,
+        }));
+        lan_a
+            .start(MeshConfig::new("mac-host", tmp.path().join("node-a")))
+            .await
+            .unwrap();
+
+        let lan_b = Arc::new(LanTransport::new(LanConfig {
+            bind_ip: "127.0.0.1".parse().unwrap(),
+            control_port: 33420,
+            data_port: 33421,
+            discovery_port: 0,
+            pair_port: 0,
+            enable_discovery: false,
+        }));
+        lan_b
+            .start(MeshConfig::new("win-flasher", tmp.path().join("node-b")))
+            .await
+            .unwrap();
+
+        let cfg_a = TailCableConfig {
+            hostname: "mac-host".to_string(),
+            state_dir: tmp.path().join("node-a"),
+            mode: TransportMode::Lan,
+            control_port: 33410,
+            data_port: 33400,
+            lan_discovery_port: 0,
+            lan_pair_port: lan_a.pair_port(),
+            ..TailCableConfig::default()
+        };
+        let cfg_b = TailCableConfig {
+            hostname: "win-flasher".to_string(),
+            state_dir: tmp.path().join("node-b"),
+            mode: TransportMode::Lan,
+            control_port: 33420,
+            data_port: 33421,
+            lan_discovery_port: 0,
+            lan_pair_port: lan_b.pair_port(),
+            ..TailCableConfig::default()
+        };
+
+        let daemon_a =
+            TailCableDaemon::new(cfg_a, Arc::clone(&lan_a) as Arc<dyn MeshTransport>).unwrap();
+        daemon_a.set_lan_transport(Some(Arc::clone(&lan_a)));
+        let daemon_b =
+            TailCableDaemon::new(cfg_b, Arc::clone(&lan_b) as Arc<dyn MeshTransport>).unwrap();
+        daemon_b.set_lan_transport(Some(Arc::clone(&lan_b)));
+
+        #[cfg(unix)]
+        let ipc_a_ep = IpcEndpoint::from_path(tmp.path().join("a.sock"));
+        #[cfg(not(unix))]
+        let ipc_a_ep = IpcEndpoint::Tcp("127.0.0.1:0".parse().unwrap());
+        #[cfg(unix)]
+        let ipc_b_ep = IpcEndpoint::from_path(tmp.path().join("b.sock"));
+        #[cfg(not(unix))]
+        let ipc_b_ep = IpcEndpoint::Tcp("127.0.0.1:0".parse().unwrap());
+
+        let svc_a = daemon_a
+            .start_services(Arc::new(NoopDataHandler), ipc_a_ep)
+            .await
+            .unwrap();
+        let svc_b = daemon_b
+            .start_services(Arc::new(NoopDataHandler), ipc_b_ep)
+            .await
+            .unwrap();
+        let ipc_a = svc_a.ipc.endpoint().clone();
+        let ipc_b = svc_b.ipc.endpoint().clone();
+
+        // 1. CLI `lan discover` and `lan pending`
+        if let Commands::Lan(args) = Cli::try_parse_from(["tailcable", "lan", "discover"])
+            .unwrap()
+            .command
+        {
+            run_lan(&ipc_b, args, true).await.unwrap();
+        }
+        if let Commands::Lan(args) = Cli::try_parse_from(["tailcable", "lan", "pending"])
+            .unwrap()
+            .command
+        {
+            run_lan(&ipc_b, args, true).await.unwrap();
+        }
+
+        // 2. 1-Click Confirm flow via CLI: A runs `lan request`, B polls pending and runs `lan approve`
+        let target_b = format!("127.0.0.1:{}", lan_b.pair_port());
+        let ipc_a_clone = ipc_a.clone();
+        let target_b_clone = target_b.clone();
+        let req_task = tokio::spawn(async move {
+            let cli =
+                Cli::try_parse_from(["tailcable", "lan", "request", &target_b_clone]).unwrap();
+            if let Commands::Lan(args) = cli.command {
+                run_lan(&ipc_a_clone, args, true).await
+            } else {
+                unreachable!()
+            }
+        });
+
+        let pending_req_id = {
+            let mut found = None;
+            for _ in 0..50 {
+                if let IpcResponse::LanPendingPairs { requests, .. } =
+                    IpcClient::call(&ipc_b, IpcRequest::LanPendingPairs)
+                        .await
+                        .unwrap()
+                {
+                    if let Some(first) = requests.first() {
+                        found = Some(first.request_id.clone());
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            found.expect("Node B should see pending 1-click pairing request")
+        };
+
+        if let Commands::Lan(args) =
+            Cli::try_parse_from(["tailcable", "lan", "approve", &pending_req_id])
+                .unwrap()
+                .command
+        {
+            run_lan(&ipc_b, args, true).await.unwrap();
+        }
+        req_task.await.unwrap().unwrap();
+
+        let paired_b = lan_b.list_paired();
+        assert_eq!(paired_b.len(), 1);
+        let node_a_id = paired_b[0].node_id.clone();
+
+        // 3. Unpair via CLI `lan unpair`
+        if let Commands::Lan(args) = Cli::try_parse_from(["tailcable", "lan", "unpair", &node_a_id])
+            .unwrap()
+            .command
+        {
+            run_lan(&ipc_b, args, true).await.unwrap();
+        }
+        assert!(lan_b.list_paired().is_empty());
+
+        // 4. 6-Digit PIN fallback via CLI (`lan code` + `lan pair --code`)
+        let code_resp = IpcClient::call(&ipc_b, IpcRequest::LanGenerateCode)
+            .await
+            .unwrap();
+        let pin = match code_resp {
+            IpcResponse::LanPairingCode(c) => c.code,
+            other => panic!("expected LanPairingCode, got {other:?}"),
+        };
+        if let Commands::Lan(args) =
+            Cli::try_parse_from(["tailcable", "lan", "pair", &target_b, "--code", &pin])
+                .unwrap()
+                .command
+        {
+            run_lan(&ipc_a, args, true).await.unwrap();
+        }
+        assert_eq!(lan_b.list_paired().len(), 1);
+
+        svc_a.shutdown().await;
+        svc_b.shutdown().await;
+        lan_a.shutdown().await.unwrap();
+        lan_b.shutdown().await.unwrap();
     }
 }

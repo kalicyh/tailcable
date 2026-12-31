@@ -18,7 +18,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tailcable_net::MeshTransport;
+use tailcable_net::{LanTransport, MeshTransport};
 use tailcable_proto::ControlError;
 use tailcable_sys::{ClientVhciAdapter, TopologyProvider};
 use tailcable_usbip::DeviceRegistry;
@@ -44,10 +44,18 @@ pub use lease::{
     TokenValidationError,
 };
 pub use runtime::{
-    create_and_start_tsnet_transport, create_tsnet_transport, devid_from_busid,
-    enumerated_to_present, ClientAttachHook, HostDeviceBackendFactory, HostHotplugBridge,
-    HostHotplugHandle, NusbDeviceBackendFactory, StickyAttachConfig, StickyAttachEvent,
-    StickyAttachHandle, StickyAttachSupervisor, UsbIpDataHandler,
+    create_and_start_transport_for_config, create_and_start_tsnet_transport,
+    create_transport_for_config, create_tsnet_transport, devid_from_busid, enumerated_to_present,
+    find_adb_binary, AdbTransportFactory, BuiltTransport, ClientAttachHook,
+    HostDeviceBackendFactory, HostHotplugBridge, HostHotplugHandle, NusbAdbTransportFactory,
+    NusbDeviceBackendFactory, StickyAttachConfig, StickyAttachEvent, StickyAttachHandle,
+    StickyAttachOptions, StickyAttachSupervisor, UsbIpDataHandler, ADB_FASTPATH_PORT_END,
+    ADB_FASTPATH_PORT_START,
+};
+pub use tailcable_net::{
+    HybridTransport, LanConfig, LanDiscoveredPeer, LanPairingCode, OutgoingLanPairInfo,
+    PairedLanPeer, PendingLanPairRequest, TransportMode, DEFAULT_LAN_DISCOVERY_PORT,
+    DEFAULT_LAN_PAIR_PORT,
 };
 
 /// Result alias for `tailcable-daemon` operations.
@@ -104,8 +112,12 @@ pub enum DaemonError {
 struct RuntimeWiring {
     registry: Option<Arc<DeviceRegistry>>,
     hotplug: Option<Arc<HostHotplugBridge>>,
+    adb_factory: Option<Arc<dyn AdbTransportFactory>>,
     vhci: Option<Arc<dyn ClientVhciAdapter>>,
     attach_hook: Option<Arc<dyn ClientAttachHook>>,
+    lan: Option<Arc<LanTransport>>,
+    prefer_adb_fastpath: bool,
+    auto_adb_connect: bool,
 }
 
 /// High-level TailCable daemon coordinating [`MeshTransport`], [`PortStickyLeaseManager`],
@@ -154,8 +166,41 @@ impl TailCableDaemon {
         }))
     }
 
+    /// Creates a `TailCableDaemon` from a [`BuiltTransport`] (`Lan`, `Tailscale`, or `Hybrid`),
+    /// automatically wiring its [`LanTransport`] handle for LAN discovery & pairing IPC commands.
+    pub fn with_built_transport(
+        config: TailCableConfig,
+        built: BuiltTransport,
+    ) -> Result<Arc<Self>> {
+        let daemon = Self::new(config, built.transport)?;
+        daemon.set_lan_transport(built.lan);
+        Ok(daemon)
+    }
+
+    /// Wires or clears the [`LanTransport`] handle serving LAN discovery and pairing IPC commands.
+    pub fn set_lan_transport(&self, lan: Option<Arc<LanTransport>>) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.lan = lan;
+    }
+
+    /// Returns the wired [`LanTransport`] handle, if LAN or Hybrid mode is active.
+    pub fn lan_transport(&self) -> Option<Arc<LanTransport>> {
+        self.wiring
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .lan
+            .clone()
+    }
+
     /// Configures live OS topology, `DeviceRegistry`, and `NusbDeviceBackendFactory`
     /// (plus optional default `ClientVhciAdapter`).
+    ///
+    /// Automatically enables zero-VM native ADB fast-path routing on macOS (or whenever
+    /// no local kernel VHCI adapter is available) so Android ADB devices attach instantly
+    /// without needing a Linux Micro-VM.
     pub fn enable_live_runtime(&self, enable_vhci: bool) {
         let registry = Arc::new(DeviceRegistry::new());
         let hotplug = HostHotplugBridge::live(Arc::clone(&self.leases), Arc::clone(&registry));
@@ -166,6 +211,7 @@ impl TailCableDaemon {
         } else {
             None
         };
+        let prefer_adb_fastpath = cfg!(target_os = "macos") || vhci.is_none();
 
         let mut guard = self
             .wiring
@@ -174,6 +220,37 @@ impl TailCableDaemon {
         guard.registry = Some(registry);
         guard.hotplug = Some(hotplug);
         guard.vhci = vhci;
+        guard.prefer_adb_fastpath = prefer_adb_fastpath;
+        guard.auto_adb_connect = true;
+    }
+
+    /// Explicitly configures whether ADB devices should route via the zero-VM native ADB
+    /// fast-path (`127.0.0.1:15555..15575`) when attaching via IPC.
+    pub fn set_prefer_adb_fastpath(&self, prefer: bool) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.prefer_adb_fastpath = prefer;
+    }
+
+    /// Wires a custom host-side [`AdbTransportFactory`] for serving [`FastPathKind::Adb`]
+    /// data streams (defaults to live `nusb` [`NusbAdbTransportFactory`] when `None`).
+    pub fn set_adb_transport_factory(&self, factory: Option<Arc<dyn AdbTransportFactory>>) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.adb_factory = factory;
+    }
+
+    /// Returns the configured custom [`AdbTransportFactory`], if any.
+    pub fn adb_transport_factory(&self) -> Option<Arc<dyn AdbTransportFactory>> {
+        self.wiring
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .adb_factory
+            .clone()
     }
 
     /// Wires explicit topology, device registry, and USB backend factory (ideal for tests).
@@ -312,7 +389,10 @@ impl TailCableDaemon {
         let registry = self
             .device_registry()
             .unwrap_or_else(|| Arc::new(DeviceRegistry::new()));
-        let data_handler = UsbIpDataHandler::new(registry);
+        let data_handler = match self.adb_transport_factory() {
+            Some(factory) => UsbIpDataHandler::with_adb_factory(registry, factory),
+            None => UsbIpDataHandler::new(registry),
+        };
 
         let hotplug_handle = if let Some(bridge) = self.hotplug_bridge() {
             let _ = bridge.sync_all_shared_slots().await;
@@ -483,12 +563,19 @@ impl IpcHandler for TailCableDaemon {
                     };
                 }
 
-                let (vhci, hook) = {
+                let (vhci, hook, options) = {
                     let guard = self
                         .wiring
                         .read()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    (guard.vhci.clone(), guard.attach_hook.clone())
+                    (
+                        guard.vhci.clone(),
+                        guard.attach_hook.clone(),
+                        StickyAttachOptions {
+                            prefer_adb_fastpath: guard.prefer_adb_fastpath,
+                            auto_adb_connect: guard.auto_adb_connect,
+                        },
+                    )
                 };
 
                 let cfg = StickyAttachConfig {
@@ -500,8 +587,14 @@ impl IpcHandler for TailCableDaemon {
                     derp_warn_rtt_ms: self.config.derp_warn_rtt_ms,
                 };
 
-                match StickyAttachSupervisor::start(Arc::clone(&self.transport), cfg, vhci, hook)
-                    .await
+                match StickyAttachSupervisor::start_with_options(
+                    Arc::clone(&self.transport),
+                    cfg,
+                    vhci,
+                    hook,
+                    options,
+                )
+                .await
                 {
                     Ok(handle) => {
                         let info = handle.info().await;
@@ -527,6 +620,141 @@ impl IpcHandler for TailCableDaemon {
                 };
                 handle.shutdown().await;
                 IpcResponse::Detached { attachment_id }
+            }
+            IpcRequest::LanDiscover => {
+                let Some(lan) = self.lan_transport() else {
+                    return IpcResponse::Error {
+                        message: "LAN transport is disabled (current mode is tailscale-only)"
+                            .to_string(),
+                    };
+                };
+                IpcResponse::LanDiscovered {
+                    peers: lan.discovered_peers(),
+                    local_ips: lan.local_lan_ips(),
+                    pair_port: lan.pair_port(),
+                    pending_requests: lan.pending_pair_requests(),
+                    paired_peers: lan.list_paired(),
+                }
+            }
+            IpcRequest::LanPendingPairs => {
+                let Some(lan) = self.lan_transport() else {
+                    return IpcResponse::Error {
+                        message: "LAN transport is disabled (current mode is tailscale-only)"
+                            .to_string(),
+                    };
+                };
+                IpcResponse::LanPendingPairs {
+                    requests: lan.pending_pair_requests(),
+                    outgoing: lan.active_outgoing_pair(),
+                }
+            }
+            IpcRequest::LanRequestPair { target } => {
+                let Some(lan) = self.lan_transport() else {
+                    return IpcResponse::Error {
+                        message: "LAN transport is disabled (current mode is tailscale-only)"
+                            .to_string(),
+                    };
+                };
+                let target_addr = match lan.resolve_pair_target(&target) {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: err.to_string(),
+                        };
+                    }
+                };
+                match lan.request_pair(target_addr).await {
+                    Ok(peer) => IpcResponse::LanPaired { peer },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::LanApprovePair { request_id } => {
+                let Some(lan) = self.lan_transport() else {
+                    return IpcResponse::Error {
+                        message: "LAN transport is disabled (current mode is tailscale-only)"
+                            .to_string(),
+                    };
+                };
+                match lan.approve_pair(&request_id).await {
+                    Ok(peer) => IpcResponse::LanPaired { peer },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::LanRejectPair { request_id } => {
+                let Some(lan) = self.lan_transport() else {
+                    return IpcResponse::Error {
+                        message: "LAN transport is disabled (current mode is tailscale-only)"
+                            .to_string(),
+                    };
+                };
+                match lan.reject_pair(&request_id) {
+                    Ok(true) => IpcResponse::LanPairRejected { request_id },
+                    Ok(false) => IpcResponse::Error {
+                        message: format!(
+                            "pending pairing request '{request_id}' not found or expired"
+                        ),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::LanGenerateCode => {
+                let Some(lan) = self.lan_transport() else {
+                    return IpcResponse::Error {
+                        message: "LAN transport is disabled (current mode is tailscale-only)"
+                            .to_string(),
+                    };
+                };
+                match lan.generate_pairing_code() {
+                    Ok(code) => IpcResponse::LanPairingCode(code),
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::LanPair { target, code } => {
+                let Some(lan) = self.lan_transport() else {
+                    return IpcResponse::Error {
+                        message: "LAN transport is disabled (current mode is tailscale-only)"
+                            .to_string(),
+                    };
+                };
+                let target_addr = match lan.resolve_pair_target(&target) {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        return IpcResponse::Error {
+                            message: err.to_string(),
+                        };
+                    }
+                };
+                match lan.pair_with_peer(target_addr, &code).await {
+                    Ok(peer) => IpcResponse::LanPaired { peer },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
+            }
+            IpcRequest::LanUnpair { node_id } => {
+                let Some(lan) = self.lan_transport() else {
+                    return IpcResponse::Error {
+                        message: "LAN transport is disabled (current mode is tailscale-only)"
+                            .to_string(),
+                    };
+                };
+                match lan.unpair(&node_id) {
+                    Ok(true) => IpcResponse::LanUnpaired { node_id },
+                    Ok(false) => IpcResponse::Error {
+                        message: format!("LAN peer '{node_id}' is not paired"),
+                    },
+                    Err(err) => IpcResponse::Error {
+                        message: err.to_string(),
+                    },
+                }
             }
             IpcRequest::Shutdown => {
                 let _ = self.shutdown_tx.send(true);

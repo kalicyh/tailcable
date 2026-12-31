@@ -9,8 +9,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::{
-    format_busid, AttachedPortInfo, HubSpeed, PortAddress, Result, SysError, UsbSpeed,
-    VhciPortStatus,
+    format_busid, AttachedPortInfo, DoctorReport, DoctorRole, DoctorStatus, HubSpeed, PortAddress,
+    Result, SysError, UsbSpeed, VhciPortStatus,
 };
 
 /// USB/IP wire protocol version v1.1.1 (`0x0111`).
@@ -444,6 +444,103 @@ pub fn decode_op_rep_import(
     })
 }
 
+// ============================================================================
+// 4. Linux Doctor Evaluators
+// ============================================================================
+
+/// Evaluates Linux `/dev/bus/usb` host sharing permission probes into a [`DoctorReport`].
+pub fn evaluate_linux_usbfs_check(
+    usbfs_exists: bool,
+    total_nodes: usize,
+    writable_nodes: usize,
+) -> DoctorReport {
+    if !usbfs_exists {
+        return DoctorReport {
+            name: "linux.host.usbfs_perms".to_string(),
+            role: DoctorRole::HostShare,
+            optional: false,
+            status: DoctorStatus::Fail,
+            summary: "/dev/bus/usb does not exist".to_string(),
+            remediation: Some("Verify Linux usbfs/devtmpfs is mounted.".to_string()),
+        };
+    }
+
+    if total_nodes == 0 || writable_nodes > 0 {
+        DoctorReport {
+            name: "linux.host.usbfs_perms".to_string(),
+            role: DoctorRole::HostShare,
+            optional: false,
+            status: DoctorStatus::Ok,
+            summary: format!(
+                "/dev/bus/usb accessible ({writable_nodes}/{total_nodes} device nodes writable)"
+            ),
+            remediation: None,
+        }
+    } else {
+        DoctorReport {
+            name: "linux.host.usbfs_perms".to_string(),
+            role: DoctorRole::HostShare,
+            optional: false,
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "none of the {total_nodes} USB device nodes in /dev/bus/usb are writable by current user"
+            ),
+            remediation: Some(
+                "Install a udev rule in /etc/udev/rules.d/70-tailcable-usb.rules: `SUBSYSTEM==\"usb\", MODE=\"0660\", GROUP=\"plugdev\"`, add yourself to `plugdev`, and run `sudo udevadm control --reload-rules && sudo udevadm trigger`.".to_string(),
+            ),
+        }
+    }
+}
+
+/// Evaluates Linux `vhci_hcd` sysfs probes into a [`DoctorReport`].
+pub fn evaluate_linux_vhci_check(
+    status_path: &Path,
+    attach_path: &Path,
+    status_exists: bool,
+    attach_writable: bool,
+) -> DoctorReport {
+    if !status_exists {
+        return DoctorReport {
+            name: "linux.client.vhci_hcd".to_string(),
+            role: DoctorRole::ClientReceive,
+            optional: false,
+            status: DoctorStatus::Fail,
+            summary: format!(
+                "{} not found (vhci_hcd module not loaded)",
+                status_path.display()
+            ),
+            remediation: Some(
+                "Load the USB/IP virtual host controller module: `sudo modprobe vhci-hcd` (and add `vhci-hcd` to /etc/modules-load.d/tailcable.conf).".to_string(),
+            ),
+        };
+    }
+
+    if attach_writable {
+        DoctorReport {
+            name: "linux.client.vhci_hcd".to_string(),
+            role: DoctorRole::ClientReceive,
+            optional: false,
+            status: DoctorStatus::Ok,
+            summary: format!("vhci_hcd loaded and {} is writable", attach_path.display()),
+            remediation: None,
+        }
+    } else {
+        DoctorReport {
+            name: "linux.client.vhci_hcd".to_string(),
+            role: DoctorRole::ClientReceive,
+            optional: false,
+            status: DoctorStatus::Warn,
+            summary: format!(
+                "vhci_hcd is loaded, but {} requires elevated privileges",
+                attach_path.display()
+            ),
+            remediation: Some(
+                "Run `tailcable` daemon with CAP_SYS_ADMIN / root, or grant group write permissions to /sys/devices/platform/vhci_hcd.0/{attach,detach}.".to_string(),
+            ),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,5 +735,37 @@ ss  0009 004 000 00000000 0000000000000000 0-0
 
         // PathBuf unused import check avoided.
         let _ = PathBuf::from("/sys");
+    }
+
+    #[test]
+    fn linux_doctor_evaluators() {
+        let usbfs_ok = evaluate_linux_usbfs_check(true, 4, 2);
+        assert_eq!(usbfs_ok.name, "linux.host.usbfs_perms");
+        assert_eq!(usbfs_ok.role, DoctorRole::HostShare);
+        assert!(!usbfs_ok.optional);
+        assert_eq!(usbfs_ok.status, DoctorStatus::Ok);
+
+        let usbfs_warn = evaluate_linux_usbfs_check(true, 4, 0);
+        assert_eq!(usbfs_warn.status, DoctorStatus::Warn);
+        assert!(usbfs_warn.remediation.unwrap().contains("udev"));
+
+        let usbfs_fail = evaluate_linux_usbfs_check(false, 0, 0);
+        assert_eq!(usbfs_fail.status, DoctorStatus::Fail);
+
+        let status_p = Path::new("/sys/devices/platform/vhci_hcd.0/status");
+        let attach_p = Path::new("/sys/devices/platform/vhci_hcd.0/attach");
+
+        let vhci_ok = evaluate_linux_vhci_check(status_p, attach_p, true, true);
+        assert_eq!(vhci_ok.name, "linux.client.vhci_hcd");
+        assert_eq!(vhci_ok.role, DoctorRole::ClientReceive);
+        assert!(!vhci_ok.optional);
+        assert_eq!(vhci_ok.status, DoctorStatus::Ok);
+
+        let vhci_warn = evaluate_linux_vhci_check(status_p, attach_p, true, false);
+        assert_eq!(vhci_warn.status, DoctorStatus::Warn);
+
+        let vhci_fail = evaluate_linux_vhci_check(status_p, attach_p, false, false);
+        assert_eq!(vhci_fail.status, DoctorStatus::Fail);
+        assert!(vhci_fail.remediation.unwrap().contains("modprobe vhci-hcd"));
     }
 }

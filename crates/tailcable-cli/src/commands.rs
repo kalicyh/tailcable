@@ -6,8 +6,9 @@ use std::process::ExitCode;
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use tailcable_daemon::{
-    create_and_start_tsnet_transport, DaemonError, IpcClient, IpcEndpoint, IpcRequest, IpcResponse,
-    LocalUsbDeviceInfo, TailCableConfig, TailCableDaemon,
+    create_and_start_transport_for_config, DaemonError, IpcClient, IpcEndpoint, IpcRequest,
+    IpcResponse, LanDiscoveredPeer, LocalUsbDeviceInfo, OutgoingLanPairInfo, PairedLanPeer,
+    PendingLanPairRequest, TailCableConfig, TailCableDaemon, TransportMode,
 };
 use tailcable_net::NetError;
 use tailcable_proto::{AccessPolicy, ShareMode};
@@ -16,14 +17,15 @@ use tracing::{info, warn};
 
 use crate::cli::{
     parse_port_spec, parse_remote_target, parse_vid_pid, resolve_ipc_endpoint, AttachArgs, Cli,
-    Commands, DetachArgs, ExecArgs, FastpathArgs, RemoteArgs, RemoteCommands, ShareArgs,
-    UnshareArgs, UpArgs, VmArgs,
+    Commands, DetachArgs, ExecArgs, FastpathArgs, LanArgs, LanCommands, RemoteArgs, RemoteCommands,
+    ShareArgs, UnshareArgs, UpArgs, VmArgs,
 };
 #[cfg(target_os = "macos")]
 use crate::cli::{FastpathCommands, VmCommands};
 use crate::output::{
-    print_attachment_line, print_doctor_human, print_json, print_local_devices_human,
-    print_peers_human, print_shared_slot_line, print_status_human,
+    print_attachment_line, print_doctor_human, print_json, print_lan_code_human,
+    print_lan_discover_human, print_lan_paired_human, print_lan_pending_human,
+    print_local_devices_human, print_peers_human, print_shared_slot_line, print_status_human,
 };
 
 /// Loads `TailCableConfig` from `--config` if specified, otherwise returns defaults.
@@ -81,6 +83,10 @@ pub async fn execute(cli: Cli) -> Result<ExitCode> {
             run_detach(&endpoint, args, cli.json).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Lan(args) => {
+            run_lan(&endpoint, args, cli.json).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Commands::Vm(args) => {
             run_vm(args, cli.json).await?;
             Ok(ExitCode::SUCCESS)
@@ -102,6 +108,9 @@ pub fn apply_up_overrides(mut cfg: TailCableConfig, args: &UpArgs) -> TailCableC
     if let Some(state_dir) = &args.state_dir {
         cfg.state_dir = state_dir.clone();
     }
+    if let Some(mode) = args.mode {
+        cfg.mode = mode.into();
+    }
     if let Some(auth_key) = &args.auth_key {
         if !auth_key.trim().is_empty() {
             cfg.auth_key = Some(auth_key.clone());
@@ -119,6 +128,12 @@ pub fn apply_up_overrides(mut cfg: TailCableConfig, args: &UpArgs) -> TailCableC
     if let Some(port) = args.data_port {
         cfg.data_port = port;
     }
+    if let Some(port) = args.lan_discovery_port {
+        cfg.lan_discovery_port = port;
+    }
+    if let Some(port) = args.lan_pair_port {
+        cfg.lan_pair_port = port;
+    }
     cfg
 }
 
@@ -127,12 +142,15 @@ pub fn apply_up_overrides(mut cfg: TailCableConfig, args: &UpArgs) -> TailCableC
 pub struct UpStartedInfo<'a> {
     pub status: &'static str,
     pub online: bool,
+    pub mode: TransportMode,
     pub hostname: &'a str,
     pub tailnet_ips: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_url: Option<&'a str>,
     pub control_port: u16,
     pub data_port: u16,
+    pub lan_discovery_port: u16,
+    pub lan_pair_port: u16,
     pub ipc: String,
 }
 
@@ -152,6 +170,7 @@ pub fn build_up_started_info<'a>(
     UpStartedInfo {
         status,
         online: node_info.online,
+        mode: cfg.mode,
         hostname: &node_info.hostname,
         tailnet_ips: node_info
             .tailnet_ips
@@ -161,6 +180,8 @@ pub fn build_up_started_info<'a>(
         auth_url: node_info.auth_url.as_deref(),
         control_port: cfg.control_port,
         data_port: cfg.data_port,
+        lan_discovery_port: cfg.lan_discovery_port,
+        lan_pair_port: cfg.lan_pair_port,
         ipc: format!("{endpoint:?}"),
     }
 }
@@ -177,12 +198,13 @@ async fn run_up(
 
     info!(
         hostname = %cfg.hostname,
+        mode = ?cfg.mode,
         state_dir = %cfg.state_dir.display(),
         control_url = cfg.control_url.as_deref().unwrap_or("https://controlplane.tailscale.com"),
-        "starting embedded TailCable tsnet node"
+        "starting TailCable transport"
     );
 
-    let (transport, node_info) = match create_and_start_tsnet_transport(&cfg).await {
+    let (built, node_info) = match create_and_start_transport_for_config(&cfg).await {
         Ok(started) => started,
         Err(DaemonError::Net(NetError::AuthRequired { auth_url })) => {
             if as_json {
@@ -206,14 +228,18 @@ async fn run_up(
                 println!(
                     "Tip: for headless login, pass `--auth-key tskey-...` or set `TS_AUTHKEY`."
                 );
+                println!(
+                    "Tip: for zero-login local Wi-Fi/Ethernet use, run `tailcable up --mode lan`."
+                );
                 println!("============================================================");
             }
             return Ok(());
         }
-        Err(err) => return Err(err).context("failed to start embedded tsnet transport"),
+        Err(err) => return Err(err).context("failed to start TailCable transport"),
     };
 
-    let daemon = TailCableDaemon::new(cfg.clone(), transport.clone())?;
+    let transport = built.transport.clone();
+    let daemon = TailCableDaemon::with_built_transport(cfg.clone(), built)?;
     daemon.enable_live_runtime(!args.no_vhci);
     let services = daemon
         .start_live_services(endpoint.clone())
@@ -232,14 +258,22 @@ async fn run_up(
     } else {
         if let Some(auth_url) = &node_info.auth_url {
             println!("============================================================");
-            println!("TailCable Interactive Login Required");
+            println!("TailCable Interactive Login Required (Tailscale)");
             println!("Open this URL in your browser to authenticate this node:");
             println!();
             println!("  {auth_url}");
             println!();
             println!("Tip: for headless login, pass `--auth-key tskey-...` or set `TS_AUTHKEY`.");
+            if cfg.mode == TransportMode::Hybrid {
+                println!("Note: LAN discovery & pairing are already active while Tailscale awaits login.");
+            }
             println!("============================================================");
         }
+        let mode_label = match cfg.mode {
+            TransportMode::Lan => "lan",
+            TransportMode::Tailscale => "tailscale",
+            TransportMode::Hybrid => "hybrid",
+        };
         println!(
             "TailCable daemon is {}!",
             if node_info.online {
@@ -248,9 +282,10 @@ async fn run_up(
                 "running (awaiting Tailnet login)"
             }
         );
+        println!("  Mode         : {mode_label}");
         println!("  Hostname     : {}", node_info.hostname);
         println!(
-            "  Tailnet IP   : {}",
+            "  Node IP(s)   : {}",
             if ips.is_empty() { "<pending>" } else { &ips }
         );
         if let Some(dns) = &node_info.dns_name {
@@ -258,6 +293,17 @@ async fn run_up(
         }
         println!("  Control Port : :{}", cfg.control_port);
         println!("  Data Port    : :{}", cfg.data_port);
+        if cfg.mode != TransportMode::Tailscale {
+            println!(
+                "  LAN Pairing  : :{} (UDP discovery: {})",
+                cfg.lan_pair_port,
+                if cfg.lan_discovery_port == 0 {
+                    "disabled".to_string()
+                } else {
+                    format!(":{}", cfg.lan_discovery_port)
+                }
+            );
+        }
         println!("  Local IPC    : {endpoint:?}");
         println!("Press Ctrl-C to stop.");
     }
@@ -268,7 +314,7 @@ async fn run_up(
     info!("shutting down TailCable daemon gracefully");
     services.shutdown().await;
     if let Err(err) = transport.shutdown().await {
-        warn!("tsnet transport shutdown returned warning: {err}");
+        warn!("mesh transport shutdown returned warning: {err}");
     }
     Ok(())
 }
@@ -581,6 +627,158 @@ pub async fn run_detach(endpoint: &IpcEndpoint, args: DetachArgs, as_json: bool)
     }
 }
 
+pub async fn run_lan(endpoint: &IpcEndpoint, args: LanArgs, as_json: bool) -> Result<()> {
+    match args.command {
+        LanCommands::Discover => {
+            let resp = call_daemon(endpoint, IpcRequest::LanDiscover).await?;
+            match resp {
+                IpcResponse::LanDiscovered {
+                    peers,
+                    local_ips,
+                    pair_port,
+                    pending_requests,
+                    paired_peers,
+                } => {
+                    if as_json {
+                        #[derive(Serialize)]
+                        struct LanDiscoverOut<'a> {
+                            peers: &'a [LanDiscoveredPeer],
+                            local_ips: &'a [std::net::IpAddr],
+                            pair_port: u16,
+                            pending_requests: &'a [PendingLanPairRequest],
+                            paired_peers: &'a [PairedLanPeer],
+                        }
+                        print_json(&LanDiscoverOut {
+                            peers: &peers,
+                            local_ips: &local_ips,
+                            pair_port,
+                            pending_requests: &pending_requests,
+                            paired_peers: &paired_peers,
+                        })?;
+                    } else {
+                        print_lan_discover_human(
+                            &peers,
+                            &local_ips,
+                            pair_port,
+                            &pending_requests,
+                            &paired_peers,
+                        );
+                    }
+                    Ok(())
+                }
+                other => bail!("unexpected IPC response for lan discover: {other:?}"),
+            }
+        }
+        LanCommands::Pending => {
+            let resp = call_daemon(endpoint, IpcRequest::LanPendingPairs).await?;
+            match resp {
+                IpcResponse::LanPendingPairs { requests, outgoing } => {
+                    if as_json {
+                        #[derive(Serialize)]
+                        struct LanPendingOut<'a> {
+                            requests: &'a [PendingLanPairRequest],
+                            #[serde(skip_serializing_if = "Option::is_none")]
+                            outgoing: Option<&'a OutgoingLanPairInfo>,
+                        }
+                        print_json(&LanPendingOut {
+                            requests: &requests,
+                            outgoing: outgoing.as_ref(),
+                        })?;
+                    } else {
+                        print_lan_pending_human(&requests, outgoing.as_ref());
+                    }
+                    Ok(())
+                }
+                other => bail!("unexpected IPC response for lan pending: {other:?}"),
+            }
+        }
+        LanCommands::Request { target } => {
+            let resp = call_daemon(endpoint, IpcRequest::LanRequestPair { target }).await?;
+            match resp {
+                IpcResponse::LanPaired { peer } => {
+                    if as_json {
+                        print_json(&peer)?;
+                    } else {
+                        print_lan_paired_human(&peer);
+                    }
+                    Ok(())
+                }
+                other => bail!("unexpected IPC response for lan request: {other:?}"),
+            }
+        }
+        LanCommands::Approve { request_id } => {
+            let resp = call_daemon(endpoint, IpcRequest::LanApprovePair { request_id }).await?;
+            match resp {
+                IpcResponse::LanPaired { peer } => {
+                    if as_json {
+                        print_json(&peer)?;
+                    } else {
+                        print_lan_paired_human(&peer);
+                    }
+                    Ok(())
+                }
+                other => bail!("unexpected IPC response for lan approve: {other:?}"),
+            }
+        }
+        LanCommands::Reject { request_id } => {
+            let resp = call_daemon(endpoint, IpcRequest::LanRejectPair { request_id }).await?;
+            match resp {
+                IpcResponse::LanPairRejected { request_id } => {
+                    if as_json {
+                        print_json(&serde_json::json!({ "rejected": request_id }))?;
+                    } else {
+                        println!("Rejected LAN pairing request '{request_id}'.");
+                    }
+                    Ok(())
+                }
+                other => bail!("unexpected IPC response for lan reject: {other:?}"),
+            }
+        }
+        LanCommands::Code => {
+            let resp = call_daemon(endpoint, IpcRequest::LanGenerateCode).await?;
+            match resp {
+                IpcResponse::LanPairingCode(code) => {
+                    if as_json {
+                        print_json(&code)?;
+                    } else {
+                        print_lan_code_human(&code);
+                    }
+                    Ok(())
+                }
+                other => bail!("unexpected IPC response for lan code: {other:?}"),
+            }
+        }
+        LanCommands::Pair { target, code } => {
+            let resp = call_daemon(endpoint, IpcRequest::LanPair { target, code }).await?;
+            match resp {
+                IpcResponse::LanPaired { peer } => {
+                    if as_json {
+                        print_json(&peer)?;
+                    } else {
+                        print_lan_paired_human(&peer);
+                    }
+                    Ok(())
+                }
+                other => bail!("unexpected IPC response for lan pair: {other:?}"),
+            }
+        }
+        LanCommands::Unpair { node_id } => {
+            let resp = call_daemon(endpoint, IpcRequest::LanUnpair { node_id }).await?;
+            match resp {
+                IpcResponse::LanUnpaired { node_id } => {
+                    if as_json {
+                        print_json(&serde_json::json!({ "unpaired": node_id }))?;
+                    } else {
+                        println!("Unpaired LAN peer '{node_id}'.");
+                    }
+                    Ok(())
+                }
+                other => bail!("unexpected IPC response for lan unpair: {other:?}"),
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 async fn run_vm(args: VmArgs, as_json: bool) -> Result<()> {
     use tailcable_sys::macos_vm::{MicroVmManager, VmConfig};
@@ -734,8 +932,10 @@ fn run_doctor_cmd(as_json: bool) -> Result<ExitCode> {
     } else {
         print_doctor_human(&reports);
     }
-    let has_fail = reports.iter().any(|r| r.status == DoctorStatus::Fail);
-    if has_fail {
+    let has_required_fail = reports
+        .iter()
+        .any(|r| !r.optional && r.status == DoctorStatus::Fail);
+    if has_required_fail {
         Ok(ExitCode::from(1))
     } else {
         Ok(ExitCode::SUCCESS)

@@ -894,6 +894,18 @@ mod tests {
                     }),
                     tags: vec![],
                 },
+                MeshPeer {
+                    node_id: "n4".into(),
+                    hostname: "lan-bench".into(),
+                    dns_name: Some("lan-bench.local".into()),
+                    tailnet_ips: vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42))],
+                    online: true,
+                    link_path: Some(LinkPath::LanDirect(SocketAddr::from((
+                        [192, 168, 1, 42],
+                        32410,
+                    )))),
+                    tags: vec!["lan:paired".into()],
+                },
             ],
         };
 
