@@ -172,6 +172,11 @@ impl AdbBusSlot {
 /// `ctx.busid` when serving [`FastPathKind::Storage`] sessions.
 pub type EnumeratedDeviceMap = Arc<StdMutex<HashMap<String, EnumeratedUsbDevice>>>;
 
+/// Shared `busid -> StorageExportRoot` cache populated by [`HostHotplugBridge`] on device
+/// capture and consulted by [`UsbIpDataHandler`] on every incoming [`FastPathKind::Storage`]
+/// WebDAV TCP connection (`< 1ms` fast path, avoiding per-connection OS volume probes).
+pub type StorageExportMap = Arc<StdMutex<HashMap<String, StorageExportRoot>>>;
+
 /// Pluggable host-side resolver mapping a shared USB Mass Storage device to its OS-mounted
 /// filesystem volume(s) for [`FastPathKind::Storage`] WebDAV export.
 #[async_trait]
@@ -215,6 +220,8 @@ pub struct UsbIpDataHandler {
     adb_factory: Arc<dyn AdbTransportFactory>,
     adb_slots: StdMutex<HashMap<String, Arc<AdbBusSlot>>>,
     enumerated_devices: EnumeratedDeviceMap,
+    storage_exports: StorageExportMap,
+    storage_resolve_locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     storage_resolver: Arc<dyn StorageVolumeResolver>,
     webdav_locks: StdMutex<HashMap<String, Arc<WebDavLockTable>>>,
 }
@@ -245,11 +252,31 @@ impl UsbIpDataHandler {
         enumerated_devices: EnumeratedDeviceMap,
         storage_resolver: Arc<dyn StorageVolumeResolver>,
     ) -> Arc<Self> {
+        Self::with_storage_cache(
+            registry,
+            adb_factory,
+            enumerated_devices,
+            Arc::new(StdMutex::new(HashMap::new())),
+            storage_resolver,
+        )
+    }
+
+    /// Creates a new `UsbIpDataHandler` sharing a pre-populated [`StorageExportMap`] cache
+    /// with [`HostHotplugBridge`].
+    pub fn with_storage_cache(
+        registry: Arc<DeviceRegistry>,
+        adb_factory: Arc<dyn AdbTransportFactory>,
+        enumerated_devices: EnumeratedDeviceMap,
+        storage_exports: StorageExportMap,
+        storage_resolver: Arc<dyn StorageVolumeResolver>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             registry,
             adb_factory,
             adb_slots: StdMutex::new(HashMap::new()),
             enumerated_devices,
+            storage_exports,
+            storage_resolve_locks: StdMutex::new(HashMap::new()),
             storage_resolver,
             webdav_locks: StdMutex::new(HashMap::new()),
         })
@@ -277,6 +304,92 @@ impl UsbIpDataHandler {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.entry(busid.to_string()).or_default().clone()
+    }
+
+    fn storage_resolve_lock_for(&self, busid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .storage_resolve_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry(busid.to_string()).or_default().clone()
+    }
+
+    async fn resolve_or_get_storage_export(
+        &self,
+        busid: &str,
+        dev: &EnumeratedUsbDevice,
+    ) -> Result<StorageExportRoot> {
+        // Fast path (< 0.1ms): reuse cached StorageExportRoot when its directory still exists.
+        if let Some(cached) = {
+            let guard = self
+                .storage_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(busid).cloned()
+        } {
+            if is_storage_export_root_valid(&cached).await {
+                return Ok(cached);
+            }
+        }
+
+        // Cache miss or stale directory: coalesce concurrent WebDAV connections per busid
+        // so parallel Finder/webdavfs streams never stampede `powershell.exe` / `ioreg`.
+        let resolve_lock = self.storage_resolve_lock_for(busid);
+        let _resolve_guard = resolve_lock.lock().await;
+
+        if let Some(cached) = {
+            let guard = self
+                .storage_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(busid).cloned()
+        } {
+            if is_storage_export_root_valid(&cached).await {
+                return Ok(cached);
+            }
+            // Stale entry whose path disappeared: evict before re-resolving.
+            let mut guard = self
+                .storage_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(busid);
+        }
+
+        let resolved = self.storage_resolver.resolve_volumes(dev).await?;
+        let still_present = {
+            let guard = self
+                .enumerated_devices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.contains_key(busid)
+        };
+        if still_present {
+            let mut guard = self
+                .storage_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(busid.to_string(), resolved.clone());
+        }
+        Ok(resolved)
+    }
+}
+
+async fn is_storage_export_root_valid(root: &StorageExportRoot) -> bool {
+    match root {
+        StorageExportRoot::SingleVolume { path, .. } => tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|meta| meta.is_dir()),
+        StorageExportRoot::MultiVolume { volumes, .. } => {
+            for vol in volumes {
+                if tokio::fs::metadata(&vol.mount_path)
+                    .await
+                    .is_ok_and(|meta| meta.is_dir())
+                {
+                    return true;
+                }
+            }
+            false
+        }
     }
 }
 
@@ -352,8 +465,10 @@ impl DataSessionHandler for UsbIpDataHandler {
                     ))
                 })?;
 
-                let export_root: WebDavExportRoot =
-                    self.storage_resolver.resolve_volumes(&dev).await?.into();
+                let export_root: WebDavExportRoot = self
+                    .resolve_or_get_storage_export(&ctx.busid, &dev)
+                    .await?
+                    .into();
                 let locks = self.webdav_locks_for(&ctx.busid);
                 debug!(
                     peer = %ctx.peer.hostname,
@@ -495,6 +610,7 @@ pub struct HostHotplugBridge {
     registry: Arc<DeviceRegistry>,
     backend_factory: Arc<dyn HostDeviceBackendFactory>,
     enumerated_devices: EnumeratedDeviceMap,
+    storage_exports: StorageExportMap,
     storage_resolver: Arc<dyn StorageVolumeResolver>,
     prefer_host_storage_fastpath: bool,
 }
@@ -535,6 +651,7 @@ impl HostHotplugBridge {
             registry,
             backend_factory,
             enumerated_devices,
+            storage_exports: Arc::new(StdMutex::new(HashMap::new())),
             storage_resolver,
             prefer_host_storage_fastpath,
         })
@@ -549,6 +666,11 @@ impl HostHotplugBridge {
     /// Returns the shared `busid -> EnumeratedUsbDevice` map populated on capture.
     pub fn enumerated_devices(&self) -> EnumeratedDeviceMap {
         Arc::clone(&self.enumerated_devices)
+    }
+
+    /// Returns the shared `busid -> StorageExportRoot` cache populated on capture.
+    pub fn storage_exports(&self) -> StorageExportMap {
+        Arc::clone(&self.storage_exports)
     }
 
     /// Enumerates locally connected physical USB devices with resolved USB2/USB3 companion ports
@@ -692,6 +814,13 @@ impl HostHotplugBridge {
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard.remove(&dev.busid);
                     }
+                    {
+                        let mut guard = self
+                            .storage_exports
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.remove(&dev.busid);
+                    }
                     let notes = self.leases.on_device_departed(
                         &dev.bus_id,
                         &dev.port_chain,
@@ -710,8 +839,15 @@ impl HostHotplugBridge {
     /// Unregisters a device from [`DeviceRegistry`] (e.g. when a slot is unshared).
     pub fn unregister_busid(&self, busid: &str) {
         self.registry.unregister(busid);
+        {
+            let mut guard = self
+                .enumerated_devices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(busid);
+        }
         let mut guard = self
-            .enumerated_devices
+            .storage_exports
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.remove(busid);
@@ -799,6 +935,15 @@ impl HostHotplugBridge {
             {
                 Ok(export_root) => {
                     let volume_name = export_root.display_name().to_string();
+                    // Cache the resolved StorageExportRoot BEFORE notifying leases so every
+                    // incoming WebDAV TCP connection serves in < 1ms without re-running OS probes.
+                    {
+                        let mut guard = self
+                            .storage_exports
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.insert(dev.busid.clone(), export_root);
+                    }
                     // Best-effort raw USB backend registration; on macOS (SIP/IOUSBMassStorageDriver)
                     // and Windows (USBSTOR), raw `nusb` open may fail — which MUST NOT block
                     // File-Level Storage Fast-Path sharing!
@@ -839,6 +984,14 @@ impl HostHotplugBridge {
                         error = %resolve_err,
                         "host Storage Fast-Path volume resolution failed; falling back to raw USB/IP"
                     );
+                    // Clear any stale cached storage export if volume resolution failed.
+                    {
+                        let mut guard = self
+                            .storage_exports
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.remove(&dev.busid);
+                    }
                     // If the user explicitly unmounted the drive (or volume resolution failed),
                     // try raw USB open as fallback; if raw open also fails, surface the clear
                     // volume-resolution guidance.
@@ -862,6 +1015,13 @@ impl HostHotplugBridge {
             }
         }
 
+        {
+            let mut guard = self
+                .storage_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(&dev.busid);
+        }
         let backend = self.backend_factory.open_device(dev).await?;
         // Register in DeviceRegistry BEFORE emitting SlotDeviceReady so an immediate
         // client OP_REQ_IMPORT after receiving the event never races with registration.

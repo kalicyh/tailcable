@@ -3654,9 +3654,10 @@ async fn windows_usbstor_storage_fastpath_fallback_when_raw_open_fails_serves_we
     assert!(!vol_dir.join("from-mac.txt").exists());
 
     let seen = resolver.seen_instance_ids.lock().expect("lock").clone();
-    assert!(
-        seen.len() >= 2,
-        "expected host capture + webdav session resolution"
+    assert_eq!(
+        seen.len(),
+        1,
+        "expected host capture to cache StorageExportRoot so WebDAV connections skip re-resolving"
     );
     assert!(seen
         .iter()
@@ -4050,5 +4051,278 @@ async fn control_client_call_returns_closed_immediately_after_read_task_eof_with
         matches!(rpc_res, Err(DaemonError::ControlClosed)),
         "expected DaemonError::ControlClosed, got {rpc_res:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn storage_export_cache_serves_parallel_webdav_in_one_resolve_evicts_on_disconnect_and_coalesces_misses(
+) {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tailcable_sys::{EnumeratedUsbDevice, HotplugEvent, StorageExportRoot, TopologyProvider};
+    use tailcable_usbip::{DeviceRegistry, UsbDeviceBackend};
+
+    use crate::runtime::{
+        HostDeviceBackendFactory, HostHotplugBridge, NusbAdbTransportFactory,
+        StorageVolumeResolver, UsbIpDataHandler,
+    };
+
+    struct StaticTopology(Vec<EnumeratedUsbDevice>);
+    impl TopologyProvider for StaticTopology {
+        fn list_devices(&self) -> tailcable_sys::Result<Vec<EnumeratedUsbDevice>> {
+            Ok(self.0.clone())
+        }
+        fn resolve_physical_slot(&self, dev: &EnumeratedUsbDevice) -> PhysicalSlotId {
+            PhysicalSlotId::new(dev.bus_id.clone(), dev.port_chain.clone())
+        }
+        fn watch_hotplug(
+            &self,
+        ) -> tailcable_sys::Result<tokio::sync::mpsc::Receiver<HotplugEvent>> {
+            let (_tx, rx) = tokio::sync::mpsc::channel(4);
+            Ok(rx)
+        }
+    }
+
+    struct FailingFactory;
+    #[async_trait]
+    impl HostDeviceBackendFactory for FailingFactory {
+        async fn open_device(
+            &self,
+            _dev: &EnumeratedUsbDevice,
+        ) -> Result<Arc<dyn UsbDeviceBackend>> {
+            Err(DaemonError::UsbIp("USBSTOR raw open unavailable".into()))
+        }
+    }
+
+    struct CountingResolver {
+        vol_dir: std::path::PathBuf,
+        calls: AtomicUsize,
+        delay: Duration,
+    }
+    #[async_trait]
+    impl StorageVolumeResolver for CountingResolver {
+        async fn resolve_volumes(&self, _dev: &EnumeratedUsbDevice) -> Result<StorageExportRoot> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            Ok(StorageExportRoot::SingleVolume {
+                name: "Drive E".into(),
+                path: self.vol_dir.clone(),
+            })
+        }
+    }
+
+    async fn run_webdav_request(
+        handler: Arc<UsbIpDataHandler>,
+        busid: String,
+        req: &'static [u8],
+    ) -> String {
+        let (client_end, server_end) = tokio::io::duplex(16 * 1024);
+        let ctx = DataSessionContext {
+            peer: PeerIdentity {
+                node_id: "peer-mac".into(),
+                hostname: "MacBook-Air".into(),
+                user_login: "user@example.com".into(),
+                tags: Vec::new(),
+                tailnet_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            lease_id: "lease-1".into(),
+            slot_id: busid.clone(),
+            busid,
+            fast_path: Some(FastPathKind::Storage),
+        };
+        let serve_task = tokio::spawn(async move {
+            handler
+                .handle_session(Box::new(server_end), ctx)
+                .await
+                .expect("serve webdav");
+        });
+
+        let mut s = client_end;
+        s.write_all(req).await.expect("write req");
+        s.flush().await.expect("flush req");
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut resp))
+            .await
+            .expect("read timeout")
+            .expect("read resp");
+        drop(s);
+        serve_task.await.expect("join serve");
+        String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    let dir = temp_test_dir("storage-cache");
+    let vol_dir = dir.join("drive_e");
+    std::fs::create_dir_all(&vol_dir).expect("mkdir vol");
+    std::fs::write(vol_dir.join("cyh.pptx"), b"slides").expect("write pptx");
+
+    let dev = EnumeratedUsbDevice {
+        device_id: "win-sandisk".into(),
+        bus_id: "3635".into(),
+        port_chain: vec![13, 1],
+        busnum: None,
+        device_address: 4,
+        busid: "3635-13.1".into(),
+        devid: crate::runtime::devid_from_busid("3635-13.1"),
+        sysfs_path: None,
+        location_id: None,
+        windows_instance_id: Some("USB\\VID_0781&PID_5591\\SANDISK".into()),
+        windows_location_paths: Vec::new(),
+        windows_driver: Some("USBSTOR".into()),
+        summary: UsbDeviceSummary {
+            vid: 0x0781,
+            pid: 0x5591,
+            manufacturer: Some("SanDisk".into()),
+            product: Some("SanDisk 3.2Gen1".into()),
+            serial: Some("0501c6076527645277".into()),
+            speed: UsbSpeed::Super,
+            device_class: 0,
+            device_subclass: 0,
+            device_protocol: 0,
+            interfaces: vec![UsbInterfaceSummary {
+                interface_number: 0,
+                class: 0x08,
+                subclass: 0x06,
+                protocol: 0x50,
+                interface_name: Some("Mass Storage".into()),
+            }],
+            inferred_mode: InferredDeviceMode::MassStorage,
+        },
+    };
+
+    let leases = Arc::new(PortStickyLeaseManager::new(LeaseManagerConfig::default()));
+    let registry = Arc::new(DeviceRegistry::new());
+    let resolver = Arc::new(CountingResolver {
+        vol_dir: vol_dir.clone(),
+        calls: AtomicUsize::new(0),
+        delay: Duration::from_millis(60),
+    });
+
+    let bridge = HostHotplugBridge::with_storage_fastpath(
+        Arc::new(StaticTopology(vec![dev.clone()])),
+        Arc::clone(&leases),
+        Arc::clone(&registry),
+        Arc::new(FailingFactory),
+        Arc::new(std::sync::Mutex::new(HashMap::new())),
+        Arc::clone(&resolver) as _,
+        true,
+    );
+    let handler = UsbIpDataHandler::with_storage_cache(
+        Arc::clone(&registry),
+        NusbAdbTransportFactory::new(),
+        bridge.enumerated_devices(),
+        bridge.storage_exports(),
+        Arc::clone(&resolver) as _,
+    );
+
+    leases.share_slot(
+        "3635-13.1",
+        ShareMode::PortSticky(PhysicalSlotId::new("3635", vec![13, 1])),
+        AccessPolicy::allow_all_tailnet(),
+        None,
+    );
+
+    // 1. Host capture resolves ONCE and populates `storage_exports`.
+    bridge
+        .sync_slot_device("3635-13.1")
+        .await
+        .expect("sync")
+        .expect("present");
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
+
+    // 2. Five concurrent/sequential WebDAV OPTIONS + PROPFIND connections MUST hit the cache
+    //    (0 extra `resolve_volumes` calls; total count stays strictly == 1!).
+    let futs: Vec<_> = (0..5)
+        .map(|i| {
+            let req: &'static [u8] = if i % 2 == 0 {
+                b"OPTIONS / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            } else {
+                b"PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\nConnection: close\r\n\r\n"
+            };
+            run_webdav_request(Arc::clone(&handler), "3635-13.1".into(), req)
+        })
+        .collect();
+    let responses = futures_util::future::join_all(futs).await;
+    for (idx, resp) in responses.iter().enumerate() {
+        if idx % 2 == 0 {
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp={resp}");
+        } else {
+            assert!(resp.starts_with("HTTP/1.1 207 Multi-Status"), "resp={resp}");
+            assert!(resp.contains("cyh.pptx"), "resp={resp}");
+        }
+    }
+    assert_eq!(
+        resolver.calls.load(Ordering::SeqCst),
+        1,
+        "cached StorageExportRoot must serve all 5 WebDAV connections with 0 extra resolves"
+    );
+
+    // 3. Unplug (`HotplugEvent::Disconnected`) evicts the cached export cleanly.
+    bridge
+        .handle_hotplug_event(HotplugEvent::Disconnected {
+            device_id: dev.device_id.clone(),
+            last_known: Some(dev.clone()),
+        })
+        .await;
+    assert!(bridge
+        .storage_exports()
+        .lock()
+        .expect("lock")
+        .get("3635-13.1")
+        .is_none());
+
+    // Also verify `unregister_busid` evicts cache after re-capture.
+    bridge
+        .sync_slot_device("3635-13.1")
+        .await
+        .expect("re-sync")
+        .expect("present");
+    assert_eq!(resolver.calls.load(Ordering::SeqCst), 2);
+    assert!(bridge
+        .storage_exports()
+        .lock()
+        .expect("lock")
+        .contains_key("3635-13.1"));
+    bridge.unregister_busid("3635-13.1");
+    assert!(bridge.storage_exports().lock().expect("lock").is_empty());
+
+    // 4. Cache-miss stampede coalescing: 4 concurrent WebDAV connections hitting an empty cache
+    //    (e.g. direct `UsbIpDataHandler` usage) MUST coalesce into strictly 1 resolve call!
+    let direct_enums = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        "3635-13.1".to_string(),
+        dev,
+    )])));
+    let direct_resolver = Arc::new(CountingResolver {
+        vol_dir: vol_dir.clone(),
+        calls: AtomicUsize::new(0),
+        delay: Duration::from_millis(80),
+    });
+    let direct_handler = UsbIpDataHandler::with_factories(
+        Arc::new(DeviceRegistry::new()),
+        NusbAdbTransportFactory::new(),
+        direct_enums,
+        Arc::clone(&direct_resolver) as _,
+    );
+    let stampede_futs: Vec<_> = (0..4)
+        .map(|_| {
+            run_webdav_request(
+                Arc::clone(&direct_handler),
+                "3635-13.1".into(),
+                b"PROPFIND / HTTP/1.1\r\nHost: 127.0.0.1\r\nDepth: 1\r\nConnection: close\r\n\r\n",
+            )
+        })
+        .collect();
+    let stampede_resps = futures_util::future::join_all(stampede_futs).await;
+    for resp in &stampede_resps {
+        assert!(resp.starts_with("HTTP/1.1 207 Multi-Status"), "resp={resp}");
+        assert!(resp.contains("cyh.pptx"), "resp={resp}");
+    }
+    assert_eq!(
+        direct_resolver.calls.load(Ordering::SeqCst),
+        1,
+        "4 concurrent cache-miss WebDAV connections must coalesce into strictly 1 resolve"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

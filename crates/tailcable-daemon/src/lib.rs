@@ -50,9 +50,9 @@ pub use runtime::{
     find_adb_binary, AdbTransportFactory, BuiltTransport, ClientAttachHook, EnumeratedDeviceMap,
     HostDeviceBackendFactory, HostHotplugBridge, HostHotplugHandle, NusbAdbTransportFactory,
     NusbDeviceBackendFactory, StickyAttachConfig, StickyAttachEvent, StickyAttachHandle,
-    StickyAttachOptions, StickyAttachSupervisor, StorageVolumeResolver, SysStorageVolumeResolver,
-    UsbIpDataHandler, ADB_FASTPATH_PORT_END, ADB_FASTPATH_PORT_START, STORAGE_FASTPATH_PORT_END,
-    STORAGE_FASTPATH_PORT_START,
+    StickyAttachOptions, StickyAttachSupervisor, StorageExportMap, StorageVolumeResolver,
+    SysStorageVolumeResolver, UsbIpDataHandler, ADB_FASTPATH_PORT_END, ADB_FASTPATH_PORT_START,
+    STORAGE_FASTPATH_PORT_END, STORAGE_FASTPATH_PORT_START,
 };
 pub use tailcable_net::{
     HybridTransport, LanConfig, LanDiscoveredPeer, LanPairingCode, OutgoingLanPairInfo,
@@ -471,10 +471,15 @@ impl TailCableDaemon {
             .hotplug_bridge()
             .map(|b| b.enumerated_devices())
             .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(HashMap::new())));
-        let data_handler = UsbIpDataHandler::with_factories(
+        let storage_exports = self
+            .hotplug_bridge()
+            .map(|b| b.storage_exports())
+            .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(HashMap::new())));
+        let data_handler = UsbIpDataHandler::with_storage_cache(
             registry,
             adb_factory,
             enumerated_devices,
+            storage_exports,
             storage_resolver,
         );
 
