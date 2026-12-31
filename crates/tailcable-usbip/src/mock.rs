@@ -815,7 +815,15 @@ impl UsbDeviceBackend for MockFlashDeviceBackend {
         )))
     }
 
-    async fn set_configuration(&self, configuration: u8) -> Result<(), UsbTransferError> {
+    async fn set_configuration(
+        &self,
+        configuration: u8,
+        cancel: CancellationToken,
+    ) -> Result<(), UsbTransferError> {
+        if cancel.is_cancelled() {
+            self.cancelled_urb_count.fetch_add(1, Ordering::SeqCst);
+            return Err(UsbTransferError::Cancelled);
+        }
         if self.disconnected.load(Ordering::SeqCst) {
             return Err(UsbTransferError::Disconnected);
         }
@@ -828,7 +836,12 @@ impl UsbDeviceBackend for MockFlashDeviceBackend {
         &self,
         interface: u8,
         alt_setting: u8,
+        cancel: CancellationToken,
     ) -> Result<(), UsbTransferError> {
+        if cancel.is_cancelled() {
+            self.cancelled_urb_count.fetch_add(1, Ordering::SeqCst);
+            return Err(UsbTransferError::Cancelled);
+        }
         if self.disconnected.load(Ordering::SeqCst) {
             return Err(UsbTransferError::Disconnected);
         }
@@ -837,7 +850,15 @@ impl UsbDeviceBackend for MockFlashDeviceBackend {
         Ok(())
     }
 
-    async fn clear_halt(&self, ep_addr: u8) -> Result<(), UsbTransferError> {
+    async fn clear_halt(
+        &self,
+        ep_addr: u8,
+        cancel: CancellationToken,
+    ) -> Result<(), UsbTransferError> {
+        if cancel.is_cancelled() {
+            self.cancelled_urb_count.fetch_add(1, Ordering::SeqCst);
+            return Err(UsbTransferError::Cancelled);
+        }
         if self.disconnected.load(Ordering::SeqCst) {
             return Err(UsbTransferError::Disconnected);
         }

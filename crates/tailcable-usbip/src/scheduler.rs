@@ -274,14 +274,18 @@ async fn execute_urb(
         if let Some(action) = intercept_ep0_standard_request(setup) {
             let res = match action {
                 StandardControlAction::SetConfiguration { configuration } => {
-                    backend.set_configuration(configuration).await
+                    backend.set_configuration(configuration, cancel).await
                 }
                 StandardControlAction::SetAltSetting {
                     interface,
                     alt_setting,
-                } => backend.set_alt_setting(interface, alt_setting).await,
+                } => {
+                    backend
+                        .set_alt_setting(interface, alt_setting, cancel)
+                        .await
+                }
                 StandardControlAction::ClearHalt { endpoint_addr } => {
-                    backend.clear_halt(endpoint_addr).await
+                    backend.clear_halt(endpoint_addr, cancel).await
                 }
             };
             return match res {

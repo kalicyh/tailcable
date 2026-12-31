@@ -994,3 +994,315 @@ async fn test_nusb_live_enumeration_smoke() {
         let _ = (dev.vendor_id(), dev.product_id(), dev.bus_id());
     }
 }
+
+/// Custom backend whose `set_configuration`, `set_alt_setting`, and `clear_halt` stall until
+/// cancelled via `CancellationToken`, and whose vendor/class control request `0xFE` returns
+/// `UsbTransferError::Timeout` (`-ETIMEDOUT` / `-110`).
+struct StallingControlBackend {
+    op_started: Arc<tokio::sync::Notify>,
+    op_cancelled: Arc<tokio::sync::Notify>,
+    cancelled_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl StallingControlBackend {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            op_started: Arc::new(tokio::sync::Notify::new()),
+            op_cancelled: Arc::new(tokio::sync::Notify::new()),
+            cancelled_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl UsbDeviceBackend for StallingControlBackend {
+    fn usbip_device(&self) -> tailcable_usbip_proto::UsbIpDevice {
+        let mut dev = tailcable_usbip_proto::UsbIpDevice {
+            busnum: 3,
+            devnum: 1,
+            speed: UsbIpSpeed::Super.as_raw(),
+            id_vendor: 0x346d,
+            id_product: 0x5678,
+            bcd_device: 0x0100,
+            b_configuration_value: 1,
+            b_num_configurations: 1,
+            b_num_interfaces: 1,
+            ..Default::default()
+        };
+        dev.set_path("/mock/usb/3/3-1");
+        dev.set_busid("3-1");
+        dev
+    }
+
+    fn usbip_interfaces(&self) -> Vec<tailcable_usbip_proto::UsbIpInterface> {
+        vec![tailcable_usbip_proto::UsbIpInterface::new(0x08, 0x06, 0x50)]
+    }
+
+    fn endpoint_transfer_type(&self, ep_addr: u8) -> Option<tailcable_usbip::EndpointKind> {
+        match ep_addr {
+            0x00 => Some(tailcable_usbip::EndpointKind::Control),
+            0x01 | 0x81 => Some(tailcable_usbip::EndpointKind::Bulk),
+            _ => None,
+        }
+    }
+
+    fn endpoint_max_packet_size(&self, ep_addr: u8) -> Option<usize> {
+        match ep_addr {
+            0x00 => Some(64),
+            0x01 | 0x81 => Some(1024),
+            _ => None,
+        }
+    }
+
+    async fn control_transfer(
+        &self,
+        setup: SetupPacket,
+        _data: Bytes,
+        _flags: UrbTransferFlags,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Bytes, tailcable_usbip::UsbTransferError> {
+        if setup.b_request == 0xfe {
+            return Err(tailcable_usbip::UsbTransferError::Timeout);
+        }
+        Ok(Bytes::from(vec![0x12u8; setup.w_length as usize]))
+    }
+
+    async fn bulk_in(
+        &self,
+        _ep_addr: u8,
+        _length: usize,
+        _flags: UrbTransferFlags,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Bytes, tailcable_usbip::UsbTransferError> {
+        Err(tailcable_usbip::UsbTransferError::Fault(
+            "kIOReturnExclusiveAccess".into(),
+        ))
+    }
+
+    async fn bulk_out(
+        &self,
+        _ep_addr: u8,
+        _data: Bytes,
+        _zero_packet: bool,
+        _flags: UrbTransferFlags,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<usize, tailcable_usbip::UsbTransferError> {
+        Err(tailcable_usbip::UsbTransferError::Fault(
+            "kIOReturnExclusiveAccess".into(),
+        ))
+    }
+
+    async fn interrupt_in(
+        &self,
+        _ep_addr: u8,
+        _length: usize,
+        _flags: UrbTransferFlags,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<Bytes, tailcable_usbip::UsbTransferError> {
+        Err(tailcable_usbip::UsbTransferError::Unsupported(
+            "no interrupt ep".into(),
+        ))
+    }
+
+    async fn interrupt_out(
+        &self,
+        _ep_addr: u8,
+        _data: Bytes,
+        _zero_packet: bool,
+        _flags: UrbTransferFlags,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<usize, tailcable_usbip::UsbTransferError> {
+        Err(tailcable_usbip::UsbTransferError::Unsupported(
+            "no interrupt ep".into(),
+        ))
+    }
+
+    async fn set_configuration(
+        &self,
+        _configuration: u8,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), tailcable_usbip::UsbTransferError> {
+        self.op_started.notify_one();
+        cancel.cancelled().await;
+        self.cancelled_count.fetch_add(1, Ordering::SeqCst);
+        self.op_cancelled.notify_one();
+        Err(tailcable_usbip::UsbTransferError::Cancelled)
+    }
+
+    async fn set_alt_setting(
+        &self,
+        _interface: u8,
+        _alt_setting: u8,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), tailcable_usbip::UsbTransferError> {
+        self.op_started.notify_one();
+        cancel.cancelled().await;
+        self.cancelled_count.fetch_add(1, Ordering::SeqCst);
+        self.op_cancelled.notify_one();
+        Err(tailcable_usbip::UsbTransferError::Cancelled)
+    }
+
+    async fn clear_halt(
+        &self,
+        _ep_addr: u8,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), tailcable_usbip::UsbTransferError> {
+        self.op_started.notify_one();
+        cancel.cancelled().await;
+        self.cancelled_count.fetch_add(1, Ordering::SeqCst);
+        self.op_cancelled.notify_one();
+        Err(tailcable_usbip::UsbTransferError::Cancelled)
+    }
+
+    async fn reset(&self) -> Result<(), tailcable_usbip::UsbTransferError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn test_cmd_unlink_cancels_stalled_ep0_standard_requests_and_control_timeout_is_110() {
+    let backend = StallingControlBackend::new();
+    let registry = Arc::new(DeviceRegistry::new());
+    registry.register(backend.clone());
+    let (mut framed, devid, srv) = import_device(registry, "3-1").await;
+
+    let cases = [
+        (
+            100u32,
+            101u32,
+            SetupPacket {
+                bm_request_type: 0x00,
+                b_request: 0x09, // SET_CONFIGURATION
+                w_value: 1,
+                w_index: 0,
+                w_length: 0,
+            },
+        ),
+        (
+            102u32,
+            103u32,
+            SetupPacket {
+                bm_request_type: 0x01,
+                b_request: 0x0b, // SET_INTERFACE
+                w_value: 0,
+                w_index: 0,
+                w_length: 0,
+            },
+        ),
+        (
+            104u32,
+            105u32,
+            SetupPacket {
+                bm_request_type: 0x02,
+                b_request: 0x01, // CLEAR_FEATURE(ENDPOINT_HALT)
+                w_value: 0,
+                w_index: 0x81,
+                w_length: 0,
+            },
+        ),
+    ];
+
+    for (idx, (submit_seq, unlink_seq, setup)) in cases.into_iter().enumerate() {
+        let started = backend.op_started.notified();
+        tokio::pin!(started);
+        started.as_mut().enable();
+        let cancelled = backend.op_cancelled.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
+
+        framed
+            .send(make_control_out(submit_seq, devid, setup, Bytes::new()))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), started)
+            .await
+            .expect("stalled EP0 standard op should start");
+
+        framed
+            .send(UrbRequest::CmdUnlink(UrbCmdUnlink {
+                header: UrbHeaderBasic::cmd_unlink(unlink_seq, devid, UsbIpDirection::Out, 0),
+                unlink_seqnum: submit_seq,
+            }))
+            .await
+            .unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(1), framed.next())
+            .await
+            .expect("RET_UNLINK must arrive promptly")
+            .unwrap()
+            .unwrap();
+        match resp {
+            UrbResponse::RetUnlink(ret) => {
+                assert_eq!(ret.header.seqnum, unlink_seq);
+                assert_eq!(ret.status, urb_status::ECONNRESET);
+            }
+            other => panic!("expected RET_UNLINK(-ECONNRESET), got {other:?}"),
+        }
+
+        tokio::time::timeout(Duration::from_secs(1), cancelled)
+            .await
+            .expect("backend cancel token must fire on CMD_UNLINK");
+        assert_eq!(backend.cancelled_count.load(Ordering::SeqCst), idx + 1);
+    }
+
+    // Control transfer timeout maps to RET_SUBMIT(status = -110 / -ETIMEDOUT) on the wire.
+    framed
+        .send(make_control_in(
+            200,
+            devid,
+            SetupPacket {
+                bm_request_type: 0xa1,
+                b_request: 0xfe,
+                w_value: 0,
+                w_index: 0,
+                w_length: 1,
+            },
+        ))
+        .await
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(1), framed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match resp {
+        UrbResponse::RetSubmit(ret) => {
+            assert_eq!(ret.header.seqnum, 200);
+            assert_eq!(ret.status, urb_status::ETIMEDOUT);
+            assert_eq!(ret.status, -110);
+        }
+        other => panic!("expected RET_SUBMIT(-110), got {other:?}"),
+    }
+
+    // Subsequent healthy EP0 GET_DESCRIPTOR continues cleanly (no stray RET_SUBMIT from unlinked URBs).
+    framed
+        .send(make_control_in(
+            201,
+            devid,
+            SetupPacket {
+                bm_request_type: 0x80,
+                b_request: 0x06,
+                w_value: 0x0100,
+                w_index: 0,
+                w_length: 18,
+            },
+        ))
+        .await
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(1), framed.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match resp {
+        UrbResponse::RetSubmit(ret) => {
+            assert_eq!(ret.header.seqnum, 201);
+            assert_eq!(ret.status, urb_status::OK);
+            assert_eq!(ret.actual_length, 18);
+        }
+        other => panic!("expected healthy RET_SUBMIT for seqnum 201, got {other:?}"),
+    }
+
+    drop(framed);
+    srv.await.unwrap();
+}

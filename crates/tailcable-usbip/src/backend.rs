@@ -211,14 +211,26 @@ pub trait UsbDeviceBackend: Send + Sync {
     ) -> Result<usize, UsbTransferError>;
 
     /// Select active USB configuration (`SET_CONFIGURATION`).
-    async fn set_configuration(&self, configuration: u8) -> Result<(), UsbTransferError>;
+    async fn set_configuration(
+        &self,
+        configuration: u8,
+        cancel: CancellationToken,
+    ) -> Result<(), UsbTransferError>;
 
     /// Select interface alternate setting (`SET_INTERFACE`).
-    async fn set_alt_setting(&self, interface: u8, alt_setting: u8)
-        -> Result<(), UsbTransferError>;
+    async fn set_alt_setting(
+        &self,
+        interface: u8,
+        alt_setting: u8,
+        cancel: CancellationToken,
+    ) -> Result<(), UsbTransferError>;
 
     /// Clear endpoint HALT / STALL condition (`CLEAR_FEATURE ENDPOINT_HALT`).
-    async fn clear_halt(&self, ep_addr: u8) -> Result<(), UsbTransferError>;
+    async fn clear_halt(
+        &self,
+        ep_addr: u8,
+        cancel: CancellationToken,
+    ) -> Result<(), UsbTransferError>;
 
     /// Reset the USB device.
     async fn reset(&self) -> Result<(), UsbTransferError>;

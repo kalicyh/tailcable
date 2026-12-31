@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::future::{Future, IntoFuture};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -23,11 +25,336 @@ use crate::backend::{
 /// Maximum cached IN buffer capacity retained per endpoint (256 KiB).
 const MAX_POOLED_BUFFER_CAP: usize = 256 * 1024;
 
-/// Default timeout for EP0 control transfers.
+/// Default timeout for EP0 control transfers and blocking OS control operations.
 const DEFAULT_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Extra grace window added on top of `control_timeout` for the Rust-side safety timeout so
+/// healthy OS/IOKit timeouts (`IOUSBDevRequestTO`) still complete first when working normally,
+/// while a stalled OS callback is guaranteed to fail with `-ETIMEDOUT` (`-110`).
+const CONTROL_SAFETY_TIMEOUT_MARGIN: Duration = Duration::from_millis(500);
 
 /// Maximum time to wait when draining a cancelled `nusb` transfer completion.
 const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// On Windows (WinUSB) and macOS (IOKit), re-issuing `SET_CONFIGURATION` for the already-active
+/// configuration is either unsupported (WinUSB) or triggers blocking kernel arbitration/teardown
+/// against sibling or kernel-owned interfaces (e.g. `IOUSBMassStorageDriver` or composite Android
+/// MTP+ADB). Treat matching active configurations as an idempotent no-op on both platforms.
+const IDEMPOTENT_SET_CONFIGURATION: bool = cfg!(any(target_os = "windows", target_os = "macos"));
+
+/// Only Linux distinguishes `detach_and_claim_interface` from `claim_interface`; on macOS and
+/// Windows `nusb` aliases them to the exact same call.
+const RETRY_CLAIM_AFTER_DETACH: bool = cfg!(target_os = "linux");
+
+#[inline]
+const fn is_idempotent_active_configuration(
+    active_config: Option<u8>,
+    requested: u8,
+    os_idempotent: bool,
+) -> bool {
+    os_idempotent && matches!(active_config, Some(active) if active == requested)
+}
+
+#[inline]
+fn should_retry_claim_after_detach_error(kind: nusb::ErrorKind, is_linux: bool) -> bool {
+    is_linux
+        && !matches!(
+            kind,
+            nusb::ErrorKind::Busy | nusb::ErrorKind::Disconnected | nusb::ErrorKind::NotFound
+        )
+}
+
+#[inline]
+fn control_safety_timeout(control_timeout: Duration) -> Duration {
+    control_timeout.saturating_add(CONTROL_SAFETY_TIMEOUT_MARGIN)
+}
+
+async fn await_cancellable_with_timeout<T, F>(
+    fut: F,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<T, UsbTransferError>
+where
+    F: Future<Output = Result<T, UsbTransferError>>,
+{
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(UsbTransferError::Cancelled),
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(UsbTransferError::Timeout),
+        },
+    }
+}
+
+async fn await_control_with_safety_timeout<T, F>(
+    fut: F,
+    control_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<T, UsbTransferError>
+where
+    F: Future<Output = Result<T, UsbTransferError>>,
+{
+    await_cancellable_with_timeout(fut, control_safety_timeout(control_timeout), cancel).await
+}
+
+trait ClaimError: std::fmt::Display {
+    fn kind(&self) -> nusb::ErrorKind;
+    fn into_transfer_error(self) -> UsbTransferError;
+}
+
+impl ClaimError for nusb::Error {
+    fn kind(&self) -> nusb::ErrorKind {
+        nusb::Error::kind(self)
+    }
+
+    fn into_transfer_error(self) -> UsbTransferError {
+        map_nusb_error(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClaimOptions<'a> {
+    timeout: Duration,
+    cancel: &'a CancellationToken,
+    is_linux: bool,
+}
+
+async fn claim_with_policy<I, E, FDetach, FClaim, FutDetach, FutClaim>(
+    iface_num: u8,
+    opts: ClaimOptions<'_>,
+    detach_and_claim: FDetach,
+    claim_only: FClaim,
+) -> Result<I, UsbTransferError>
+where
+    E: ClaimError,
+    FDetach: FnOnce() -> FutDetach,
+    FClaim: FnOnce() -> FutClaim,
+    FutDetach: IntoFuture<Output = Result<I, E>>,
+    FutClaim: IntoFuture<Output = Result<I, E>>,
+{
+    let deadline = tokio::time::Instant::now() + opts.timeout;
+    let first_attempt = await_cancellable_with_timeout(
+        async { Ok(detach_and_claim().await) },
+        opts.timeout,
+        opts.cancel,
+    )
+    .await;
+
+    let first_err = match first_attempt {
+        Ok(Ok(iface)) => return Ok(iface),
+        Ok(Err(err)) => err,
+        Err(UsbTransferError::Timeout) => {
+            warn!(
+                interface = iface_num,
+                timeout_ms = opts.timeout.as_millis() as u64,
+                "claiming USB interface timed out"
+            );
+            return Err(UsbTransferError::Timeout);
+        }
+        Err(err) => return Err(err),
+    };
+
+    let err_kind = first_err.kind();
+    if err_kind == nusb::ErrorKind::Busy {
+        #[cfg(target_os = "macos")]
+        warn!(
+            interface = iface_num,
+            error = %first_err,
+            "failed to claim USB interface: exclusive access denied (kIOReturnExclusiveAccess); \
+             a macOS kernel driver (such as IOUSBMassStorageDriver) holds this interface and \
+             cannot be detached from user space under SIP"
+        );
+        #[cfg(not(target_os = "macos"))]
+        warn!(
+            interface = iface_num,
+            error = %first_err,
+            "failed to claim USB interface: interface is busy / exclusively owned by another driver"
+        );
+    }
+
+    if !should_retry_claim_after_detach_error(err_kind, opts.is_linux) {
+        return Err(first_err.into_transfer_error());
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        warn!(
+            interface = iface_num,
+            timeout_ms = opts.timeout.as_millis() as u64,
+            "claiming USB interface timed out before retry"
+        );
+        return Err(UsbTransferError::Timeout);
+    }
+
+    debug!(
+        interface = iface_num,
+        error = %first_err,
+        "detach_and_claim_interface failed on Linux, retrying claim_interface"
+    );
+    let retry_attempt =
+        await_cancellable_with_timeout(async { Ok(claim_only().await) }, remaining, opts.cancel)
+            .await;
+
+    match retry_attempt {
+        Ok(Ok(iface)) => Ok(iface),
+        Ok(Err(err)) => {
+            if err.kind() == nusb::ErrorKind::Busy {
+                warn!(
+                    interface = iface_num,
+                    error = %err,
+                    "failed to claim USB interface on retry: interface is busy / exclusively owned"
+                );
+            }
+            Err(err.into_transfer_error())
+        }
+        Err(UsbTransferError::Timeout) => {
+            warn!(
+                interface = iface_num,
+                timeout_ms = opts.timeout.as_millis() as u64,
+                "retrying USB interface claim timed out"
+            );
+            Err(UsbTransferError::Timeout)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Lock-free (across OS I/O) claimed-interface cache with per-interface claim serialization and
+/// configuration-generation invalidation.
+struct InterfaceCache<I> {
+    claimed: RwLock<BTreeMap<u8, I>>,
+    claim_locks: StdMutex<HashMap<u8, Arc<Mutex<()>>>>,
+    config_generation: AtomicU64,
+}
+
+impl<I: Clone> InterfaceCache<I> {
+    fn new() -> Self {
+        Self {
+            claimed: RwLock::new(BTreeMap::new()),
+            claim_locks: StdMutex::new(HashMap::new()),
+            config_generation: AtomicU64::new(0),
+        }
+    }
+
+    fn claim_lock_for(&self, iface_num: u8) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .claim_locks
+            .lock()
+            .expect("interface claim lock map poisoned");
+        Arc::clone(
+            guard
+                .entry(iface_num)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    #[cfg(any(not(target_os = "windows"), test))]
+    async fn get(&self, iface_num: u8) -> Option<I> {
+        self.claimed.read().await.get(&iface_num).cloned()
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn first_cancellable(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Option<I>, UsbTransferError> {
+        let guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+            g = self.claimed.read() => g,
+        };
+        Ok(guard.values().next().cloned())
+    }
+
+    async fn clear_for_reconfigure(
+        &self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<(), UsbTransferError> {
+        let mut guard = match cancel {
+            Some(token) => tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(UsbTransferError::Cancelled),
+                g = self.claimed.write() => g,
+            },
+            None => self.claimed.write().await,
+        };
+        self.config_generation.fetch_add(1, Ordering::AcqRel);
+        guard.clear();
+        Ok(())
+    }
+
+    async fn ensure_claimed<E, FDetach, FClaim, FutDetach, FutClaim, FOnInsert>(
+        &self,
+        iface_num: u8,
+        opts: ClaimOptions<'_>,
+        detach_and_claim: FDetach,
+        claim_only: FClaim,
+        on_insert: FOnInsert,
+    ) -> Result<I, UsbTransferError>
+    where
+        E: ClaimError,
+        FDetach: FnOnce() -> FutDetach,
+        FClaim: FnOnce() -> FutClaim,
+        FutDetach: IntoFuture<Output = Result<I, E>>,
+        FutClaim: IntoFuture<Output = Result<I, E>>,
+        FOnInsert: FnOnce(&I),
+    {
+        if opts.cancel.is_cancelled() {
+            return Err(UsbTransferError::Cancelled);
+        }
+
+        // Fast path: already claimed.
+        {
+            let guard = tokio::select! {
+                biased;
+                _ = opts.cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+                g = self.claimed.read() => g,
+            };
+            if let Some(iface) = guard.get(&iface_num) {
+                return Ok(iface.clone());
+            }
+        }
+
+        // Serialize concurrent claims ONLY for this specific interface number, never holding
+        // `self.claimed.write()` across blocking OS `claim_interface` calls.
+        let claim_lock = self.claim_lock_for(iface_num);
+        let _claim_guard = tokio::select! {
+            biased;
+            _ = opts.cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+            g = claim_lock.lock() => g,
+        };
+
+        // Re-check cache after acquiring per-interface claim lock.
+        {
+            let guard = tokio::select! {
+                biased;
+                _ = opts.cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+                g = self.claimed.read() => g,
+            };
+            if let Some(iface) = guard.get(&iface_num) {
+                return Ok(iface.clone());
+            }
+        }
+
+        let gen_before = self.config_generation.load(Ordering::Acquire);
+        debug!(interface = iface_num, "claiming USB interface via nusb");
+
+        let claimed = claim_with_policy(iface_num, opts, detach_and_claim, claim_only).await?;
+
+        let mut guard = self.claimed.write().await;
+        if self.config_generation.load(Ordering::Acquire) != gen_before {
+            drop(claimed);
+            return Err(UsbTransferError::Cancelled);
+        }
+        on_insert(&claimed);
+        guard.insert(iface_num, claimed.clone());
+        if opts.cancel.is_cancelled() {
+            return Err(UsbTransferError::Cancelled);
+        }
+        Ok(claimed)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct EndpointMeta {
@@ -88,8 +415,8 @@ pub struct NusbBackend {
     /// Synchronous descriptor snapshot so `usbip_device()`, `usbip_interfaces()`, and endpoint
     /// lookups never need async locks.
     cache: StdRwLock<DeviceTopologyCache>,
-    /// Claimed interfaces indexed by `bInterfaceNumber`.
-    interfaces: RwLock<BTreeMap<u8, nusb::Interface>>,
+    /// Claimed interfaces indexed by `bInterfaceNumber` (never held locked across OS claim I/O).
+    interfaces: InterfaceCache<nusb::Interface>,
     /// Opened endpoints indexed by 8-bit USB endpoint address (e.g. `0x01`, `0x81`).
     /// Each endpoint has its own `tokio::sync::Mutex` so Bulk IN, Bulk OUT, Interrupt, and EP0
     /// execute concurrently without head-of-line blocking.
@@ -112,7 +439,7 @@ impl NusbBackend {
             device,
             control_timeout: config.control_timeout,
             cache: StdRwLock::new(cache),
-            interfaces: RwLock::new(BTreeMap::new()),
+            interfaces: InterfaceCache::new(),
             endpoints: RwLock::new(HashMap::new()),
         })
     }
@@ -131,7 +458,7 @@ impl NusbBackend {
             device,
             control_timeout,
             cache: StdRwLock::new(cache),
-            interfaces: RwLock::new(BTreeMap::new()),
+            interfaces: InterfaceCache::new(),
             endpoints: RwLock::new(HashMap::new()),
         }
     }
@@ -179,47 +506,44 @@ impl NusbBackend {
         }
     }
 
-    /// Ensure an interface is claimed (detaching kernel driver on Linux when needed).
-    async fn ensure_interface(&self, iface_num: u8) -> Result<nusb::Interface, UsbTransferError> {
-        {
-            let guard = self.interfaces.read().await;
-            if let Some(iface) = guard.get(&iface_num) {
-                return Ok(iface.clone());
-            }
-        }
-
-        let mut guard = self.interfaces.write().await;
-        if let Some(iface) = guard.get(&iface_num) {
-            return Ok(iface.clone());
-        }
-
-        debug!(interface = iface_num, "claiming USB interface via nusb");
-        let claimed = match self.device.detach_and_claim_interface(iface_num).await {
-            Ok(i) => i,
-            Err(err) => {
-                debug!(
-                    interface = iface_num,
-                    error = %err,
-                    "detach_and_claim_interface failed, retrying claim_interface"
-                );
-                self.device
-                    .claim_interface(iface_num)
-                    .await
-                    .map_err(map_nusb_error)?
-            }
+    /// Ensure an interface is claimed (detaching kernel driver on Linux when needed) without
+    /// holding the global interfaces write lock across blocking OS calls.
+    async fn ensure_interface(
+        &self,
+        iface_num: u8,
+        cancel: &CancellationToken,
+    ) -> Result<nusb::Interface, UsbTransferError> {
+        let opts = ClaimOptions {
+            timeout: self.control_timeout,
+            cancel,
+            is_linux: RETRY_CLAIM_AFTER_DETACH,
         };
-        self.refresh_interface_endpoints(&claimed);
-        guard.insert(iface_num, claimed.clone());
-        Ok(claimed)
+        self.interfaces
+            .ensure_claimed(
+                iface_num,
+                opts,
+                || self.device.detach_and_claim_interface(iface_num),
+                || self.device.claim_interface(iface_num),
+                |claimed| self.refresh_interface_endpoints(claimed),
+            )
+            .await
     }
 
     /// Ensure an endpoint handle is opened and cached for `ep_addr`.
     async fn ensure_endpoint(
         &self,
         ep_addr: u8,
+        cancel: &CancellationToken,
     ) -> Result<Arc<Mutex<OpenEndpoint>>, UsbTransferError> {
+        if cancel.is_cancelled() {
+            return Err(UsbTransferError::Cancelled);
+        }
         {
-            let guard = self.endpoints.read().await;
+            let guard = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+                g = self.endpoints.read() => g,
+            };
             if let Some(ep) = guard.get(&ep_addr) {
                 return Ok(Arc::clone(ep));
             }
@@ -233,9 +557,13 @@ impl NusbBackend {
             UsbTransferError::InvalidArgument(format!("unknown endpoint 0x{ep_addr:02x}"))
         })?;
 
-        let iface = self.ensure_interface(meta.interface_number).await?;
+        let iface = self.ensure_interface(meta.interface_number, cancel).await?;
 
-        let mut guard = self.endpoints.write().await;
+        let mut guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+            g = self.endpoints.write() => g,
+        };
         if let Some(ep) = guard.get(&ep_addr) {
             return Ok(Arc::clone(ep));
         }
@@ -279,7 +607,11 @@ impl NusbBackend {
         Ok(shared)
     }
 
-    async fn drop_endpoints_for_interface(&self, iface_num: u8) {
+    async fn drop_endpoints_for_interface(
+        &self,
+        iface_num: u8,
+        cancel: &CancellationToken,
+    ) -> Result<(), UsbTransferError> {
         let ep_addrs: Vec<u8> = {
             let guard = self.cache.read().expect("topology cache lock poisoned");
             guard
@@ -289,10 +621,15 @@ impl NusbBackend {
                 .map(|(&addr, _)| addr)
                 .collect()
         };
-        let mut guard = self.endpoints.write().await;
+        let mut guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+            g = self.endpoints.write() => g,
+        };
         for addr in ep_addrs {
             guard.remove(&addr);
         }
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -300,17 +637,15 @@ impl NusbBackend {
         &self,
         recipient: Recipient,
         index: u16,
-    ) -> Result<nusb::Interface, TransferError> {
+        cancel: &CancellationToken,
+    ) -> Result<nusb::Interface, UsbTransferError> {
         if recipient == Recipient::Interface {
             let iface_num = (index & 0xff) as u8;
-            return self
-                .ensure_interface(iface_num)
-                .await
-                .map_err(|_| TransferError::InvalidArgument);
+            return self.ensure_interface(iface_num, cancel).await;
         }
 
         // Reuse an already-claimed WinUSB interface when available (e.g. ADB on composite interface 1).
-        if let Some(iface) = self.interfaces.read().await.values().next().cloned() {
+        if let Some(iface) = self.interfaces.first_cancellable(cancel).await? {
             return Ok(iface);
         }
 
@@ -325,11 +660,15 @@ impl NusbBackend {
             }
         }
         for iface_num in candidates {
-            if let Ok(iface) = self.ensure_interface(iface_num).await {
-                return Ok(iface);
+            match self.ensure_interface(iface_num, cancel).await {
+                Ok(iface) => return Ok(iface),
+                Err(UsbTransferError::Cancelled) => return Err(UsbTransferError::Cancelled),
+                Err(_) => continue,
             }
         }
-        Err(TransferError::InvalidArgument)
+        Err(UsbTransferError::InvalidArgument(
+            "no WinUSB interface available for control transfer".into(),
+        ))
     }
 
     async fn execute_control_in(
@@ -343,15 +682,19 @@ impl NusbBackend {
         let fut = async {
             if ctrl.recipient == Recipient::Interface {
                 let iface_num = (ctrl.index & 0xff) as u8;
-                let maybe_iface = {
-                    let guard = self.interfaces.read().await;
-                    guard.get(&iface_num).cloned()
-                };
-                if let Some(iface) = maybe_iface {
-                    return iface.control_in(ctrl, timeout).await;
+                if let Some(iface) = self.interfaces.get(iface_num).await {
+                    return iface
+                        .control_in(ctrl, timeout)
+                        .await
+                        .map(Bytes::from)
+                        .map_err(|err| map_control_transfer_error(err, &cancel));
                 }
             }
-            self.device.control_in(ctrl, timeout).await
+            self.device
+                .control_in(ctrl, timeout)
+                .await
+                .map(Bytes::from)
+                .map_err(|err| map_control_transfer_error(err, &cancel))
         };
 
         #[cfg(target_os = "windows")]
@@ -369,23 +712,37 @@ impl NusbBackend {
                     .get_descriptor(desc_type, desc_index, ctrl.index, timeout)
                     .await
                     .map_err(|err| match err {
-                        nusb::GetDescriptorError::Transfer(te) => te,
-                        nusb::GetDescriptorError::InvalidDescriptor => TransferError::Fault,
+                        nusb::GetDescriptorError::Transfer(te) => {
+                            map_control_transfer_error(te, &cancel)
+                        }
+                        nusb::GetDescriptorError::InvalidDescriptor => {
+                            UsbTransferError::Fault("invalid USB descriptor".into())
+                        }
                     })?;
                 data.truncate(usize::from(ctrl.length));
-                return Ok(data);
+                return Ok(Bytes::from(data));
             }
             let iface = self
-                .windows_control_interface(ctrl.recipient, ctrl.index)
+                .windows_control_interface(ctrl.recipient, ctrl.index, &cancel)
                 .await?;
-            iface.control_in(ctrl, timeout).await
+            iface
+                .control_in(ctrl, timeout)
+                .await
+                .map(Bytes::from)
+                .map_err(|err| map_control_transfer_error(err, &cancel))
         };
 
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(UsbTransferError::Cancelled),
-            res = fut => res.map(Bytes::from).map_err(map_transfer_error),
+        let res = await_control_with_safety_timeout(fut, timeout, &cancel).await;
+        if matches!(res, Err(UsbTransferError::Timeout)) {
+            warn!(
+                request = format_args!("0x{:02x}", ctrl.request),
+                value = format_args!("0x{:04x}", ctrl.value),
+                index = format_args!("0x{:04x}", ctrl.index),
+                timeout_ms = control_safety_timeout(timeout).as_millis() as u64,
+                "EP0 control IN transfer timed out"
+            );
         }
+        res
     }
 
     async fn execute_control_out(
@@ -399,30 +756,44 @@ impl NusbBackend {
         let fut = async {
             if ctrl.recipient == Recipient::Interface {
                 let iface_num = (ctrl.index & 0xff) as u8;
-                let maybe_iface = {
-                    let guard = self.interfaces.read().await;
-                    guard.get(&iface_num).cloned()
-                };
-                if let Some(iface) = maybe_iface {
-                    return iface.control_out(ctrl, timeout).await;
+                if let Some(iface) = self.interfaces.get(iface_num).await {
+                    return iface
+                        .control_out(ctrl, timeout)
+                        .await
+                        .map(|()| Bytes::new())
+                        .map_err(|err| map_control_transfer_error(err, &cancel));
                 }
             }
-            self.device.control_out(ctrl, timeout).await
+            self.device
+                .control_out(ctrl, timeout)
+                .await
+                .map(|()| Bytes::new())
+                .map_err(|err| map_control_transfer_error(err, &cancel))
         };
 
         #[cfg(target_os = "windows")]
         let fut = async {
             let iface = self
-                .windows_control_interface(ctrl.recipient, ctrl.index)
+                .windows_control_interface(ctrl.recipient, ctrl.index, &cancel)
                 .await?;
-            iface.control_out(ctrl, timeout).await
+            iface
+                .control_out(ctrl, timeout)
+                .await
+                .map(|()| Bytes::new())
+                .map_err(|err| map_control_transfer_error(err, &cancel))
         };
 
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => Err(UsbTransferError::Cancelled),
-            res = fut => res.map(|()| Bytes::new()).map_err(map_transfer_error),
+        let res = await_control_with_safety_timeout(fut, timeout, &cancel).await;
+        if matches!(res, Err(UsbTransferError::Timeout)) {
+            warn!(
+                request = format_args!("0x{:02x}", ctrl.request),
+                value = format_args!("0x{:04x}", ctrl.value),
+                index = format_args!("0x{:04x}", ctrl.index),
+                timeout_ms = control_safety_timeout(timeout).as_millis() as u64,
+                "EP0 control OUT transfer timed out"
+            );
         }
+        res
     }
 }
 
@@ -476,18 +847,18 @@ impl UsbDeviceBackend for NusbBackend {
         if let Some(action) = intercept_ep0_standard_request(setup) {
             match action {
                 StandardControlAction::SetConfiguration { configuration } => {
-                    self.set_configuration(configuration).await?;
+                    self.set_configuration(configuration, cancel).await?;
                     return Ok(Bytes::new());
                 }
                 StandardControlAction::SetAltSetting {
                     interface,
                     alt_setting,
                 } => {
-                    self.set_alt_setting(interface, alt_setting).await?;
+                    self.set_alt_setting(interface, alt_setting, cancel).await?;
                     return Ok(Bytes::new());
                 }
                 StandardControlAction::ClearHalt { endpoint_addr } => {
-                    self.clear_halt(endpoint_addr).await?;
+                    self.clear_halt(endpoint_addr, cancel).await?;
                     return Ok(Bytes::new());
                 }
             }
@@ -557,7 +928,7 @@ impl UsbDeviceBackend for NusbBackend {
         if length == 0 {
             return Ok(Bytes::new());
         }
-        let ep_lock = self.ensure_endpoint(ep_addr).await?;
+        let ep_lock = self.ensure_endpoint(ep_addr, &cancel).await?;
         let mut ep_guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
@@ -580,7 +951,7 @@ impl UsbDeviceBackend for NusbBackend {
         _flags: UrbTransferFlags,
         cancel: CancellationToken,
     ) -> Result<usize, UsbTransferError> {
-        let ep_lock = self.ensure_endpoint(ep_addr).await?;
+        let ep_lock = self.ensure_endpoint(ep_addr, &cancel).await?;
         let mut ep_guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
@@ -605,7 +976,7 @@ impl UsbDeviceBackend for NusbBackend {
         if length == 0 {
             return Ok(Bytes::new());
         }
-        let ep_lock = self.ensure_endpoint(ep_addr).await?;
+        let ep_lock = self.ensure_endpoint(ep_addr, &cancel).await?;
         let mut ep_guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
@@ -628,7 +999,7 @@ impl UsbDeviceBackend for NusbBackend {
         _flags: UrbTransferFlags,
         cancel: CancellationToken,
     ) -> Result<usize, UsbTransferError> {
-        let ep_lock = self.ensure_endpoint(ep_addr).await?;
+        let ep_lock = self.ensure_endpoint(ep_addr, &cancel).await?;
         let mut ep_guard = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
@@ -643,58 +1014,91 @@ impl UsbDeviceBackend for NusbBackend {
         submit_and_await_out(ep, data, zero_packet, cancel).await
     }
 
-    async fn set_configuration(&self, configuration: u8) -> Result<(), UsbTransferError> {
+    async fn set_configuration(
+        &self,
+        configuration: u8,
+        cancel: CancellationToken,
+    ) -> Result<(), UsbTransferError> {
+        if cancel.is_cancelled() {
+            return Err(UsbTransferError::Cancelled);
+        }
         debug!(configuration, "executing native nusb set_configuration");
 
-        // WinUSB does not support changing configurations via set_configuration(), yet USB/IP
-        // clients (vhci_hcd / usbip-win2) always send SET_CONFIGURATION for the already-active
-        // configuration during enumeration. Succeed cleanly when it already matches.
-        #[cfg(target_os = "windows")]
-        if self
+        // WinUSB does not support changing configurations via set_configuration(), and on macOS
+        // IOKit calling SetConfiguration() for the already-active configuration can block >5s or
+        // fail with kIOReturnExclusiveAccess when a kernel driver holds an interface. USB/IP
+        // clients (vhci_hcd / usbip-win2) routinely send SET_CONFIGURATION for the already-active
+        // configuration during enumeration and reset recovery, so succeed cleanly when it matches.
+        let active_config = self
             .device
             .active_configuration()
             .ok()
-            .map(|c| c.configuration_value())
-            == Some(configuration)
-        {
+            .map(|c| c.configuration_value());
+        if is_idempotent_active_configuration(
+            active_config,
+            configuration,
+            IDEMPOTENT_SET_CONFIGURATION,
+        ) {
             debug!(
                 configuration,
-                "WinUSB set_configuration is a no-op because requested configuration is already active"
+                "set_configuration is a no-op because requested configuration is already active"
             );
             return Ok(());
         }
 
         // Drop all open endpoints and claimed interfaces before switching configurations.
         {
-            let mut eps = self.endpoints.write().await;
+            let mut eps = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+                g = self.endpoints.write() => g,
+            };
             eps.clear();
         }
-        {
-            let mut ifaces = self.interfaces.write().await;
-            ifaces.clear();
-        }
-        match self.device.set_configuration(configuration).await {
+        self.interfaces.clear_for_reconfigure(Some(&cancel)).await?;
+
+        let timeout = self.control_timeout;
+        let res = await_cancellable_with_timeout(
+            async {
+                match self.device.set_configuration(configuration).await {
+                    Ok(()) => Ok(()),
+                    Err(err)
+                        if err.kind() == nusb::ErrorKind::Unsupported
+                            && self
+                                .device
+                                .active_configuration()
+                                .ok()
+                                .map(|c| c.configuration_value())
+                                == Some(configuration) =>
+                    {
+                        debug!(
+                            configuration,
+                            "set_configuration unsupported by OS driver, but requested configuration is already active"
+                        );
+                        Ok(())
+                    }
+                    Err(err) => Err(map_nusb_error(err)),
+                }
+            },
+            timeout,
+            &cancel,
+        )
+        .await;
+
+        match res {
             Ok(()) => {
                 self.refresh_cache();
                 Ok(())
             }
-            Err(err)
-                if err.kind() == nusb::ErrorKind::Unsupported
-                    && self
-                        .device
-                        .active_configuration()
-                        .ok()
-                        .map(|c| c.configuration_value())
-                        == Some(configuration) =>
-            {
-                debug!(
+            Err(UsbTransferError::Timeout) => {
+                warn!(
                     configuration,
-                    "set_configuration unsupported by OS driver, but requested configuration is already active"
+                    timeout_ms = timeout.as_millis() as u64,
+                    "native nusb set_configuration timed out"
                 );
-                self.refresh_cache();
-                Ok(())
+                Err(UsbTransferError::Timeout)
             }
-            Err(err) => Err(map_nusb_error(err)),
+            Err(err) => Err(err),
         }
     }
 
@@ -702,23 +1106,57 @@ impl UsbDeviceBackend for NusbBackend {
         &self,
         interface: u8,
         alt_setting: u8,
+        cancel: CancellationToken,
     ) -> Result<(), UsbTransferError> {
+        if cancel.is_cancelled() {
+            return Err(UsbTransferError::Cancelled);
+        }
         debug!(
             interface,
             alt_setting, "executing native nusb set_alt_setting"
         );
         // nusb requires no open endpoints on the interface while changing alternate settings.
-        self.drop_endpoints_for_interface(interface).await;
-        let iface = self.ensure_interface(interface).await?;
-        iface
-            .set_alt_setting(alt_setting)
-            .await
-            .map_err(map_nusb_error)?;
-        self.refresh_interface_endpoints(&iface);
-        Ok(())
+        self.drop_endpoints_for_interface(interface, &cancel)
+            .await?;
+        let iface = self.ensure_interface(interface, &cancel).await?;
+        let timeout = self.control_timeout;
+        let res = await_cancellable_with_timeout(
+            async {
+                iface
+                    .set_alt_setting(alt_setting)
+                    .await
+                    .map_err(map_nusb_error)
+            },
+            timeout,
+            &cancel,
+        )
+        .await;
+        match res {
+            Ok(()) => {
+                self.refresh_interface_endpoints(&iface);
+                Ok(())
+            }
+            Err(UsbTransferError::Timeout) => {
+                warn!(
+                    interface,
+                    alt_setting,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "native nusb set_alt_setting timed out"
+                );
+                Err(UsbTransferError::Timeout)
+            }
+            Err(err) => Err(err),
+        }
     }
 
-    async fn clear_halt(&self, ep_addr: u8) -> Result<(), UsbTransferError> {
+    async fn clear_halt(
+        &self,
+        ep_addr: u8,
+        cancel: CancellationToken,
+    ) -> Result<(), UsbTransferError> {
+        if cancel.is_cancelled() {
+            return Err(UsbTransferError::Cancelled);
+        }
         debug!(
             ep_addr = format_args!("0x{ep_addr:02x}"),
             "executing native nusb clear_halt"
@@ -727,26 +1165,59 @@ impl UsbDeviceBackend for NusbBackend {
         if (ep_addr & 0x0f) == 0 {
             return Ok(());
         }
-        let ep_lock = self.ensure_endpoint(ep_addr).await?;
-        let mut ep_guard = ep_lock.lock().await;
-        match &mut *ep_guard {
+        let ep_lock = self.ensure_endpoint(ep_addr, &cancel).await?;
+        let mut ep_guard = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(UsbTransferError::Cancelled),
+            g = ep_lock.lock() => g,
+        };
+        let timeout = self.control_timeout;
+        let res = match &mut *ep_guard {
             OpenEndpoint::BulkIn(p) => {
-                drain_stale_pending(&mut p.ep, Some(&mut p.buf_pool), None).await?;
-                p.ep.clear_halt().await.map_err(map_nusb_error)
+                drain_stale_pending(&mut p.ep, Some(&mut p.buf_pool), Some(&cancel)).await?;
+                await_cancellable_with_timeout(
+                    async { p.ep.clear_halt().await.map_err(map_nusb_error) },
+                    timeout,
+                    &cancel,
+                )
+                .await
             }
             OpenEndpoint::BulkOut(ep) => {
-                drain_stale_pending(ep, None, None).await?;
-                ep.clear_halt().await.map_err(map_nusb_error)
+                drain_stale_pending(ep, None, Some(&cancel)).await?;
+                await_cancellable_with_timeout(
+                    async { ep.clear_halt().await.map_err(map_nusb_error) },
+                    timeout,
+                    &cancel,
+                )
+                .await
             }
             OpenEndpoint::InterruptIn(p) => {
-                drain_stale_pending(&mut p.ep, Some(&mut p.buf_pool), None).await?;
-                p.ep.clear_halt().await.map_err(map_nusb_error)
+                drain_stale_pending(&mut p.ep, Some(&mut p.buf_pool), Some(&cancel)).await?;
+                await_cancellable_with_timeout(
+                    async { p.ep.clear_halt().await.map_err(map_nusb_error) },
+                    timeout,
+                    &cancel,
+                )
+                .await
             }
             OpenEndpoint::InterruptOut(ep) => {
-                drain_stale_pending(ep, None, None).await?;
-                ep.clear_halt().await.map_err(map_nusb_error)
+                drain_stale_pending(ep, None, Some(&cancel)).await?;
+                await_cancellable_with_timeout(
+                    async { ep.clear_halt().await.map_err(map_nusb_error) },
+                    timeout,
+                    &cancel,
+                )
+                .await
             }
+        };
+        if matches!(res, Err(UsbTransferError::Timeout)) {
+            warn!(
+                ep_addr = format_args!("0x{ep_addr:02x}"),
+                timeout_ms = timeout.as_millis() as u64,
+                "native nusb clear_halt timed out"
+            );
         }
+        res
     }
 
     async fn reset(&self) -> Result<(), UsbTransferError> {
@@ -755,11 +1226,18 @@ impl UsbDeviceBackend for NusbBackend {
             let mut eps = self.endpoints.write().await;
             eps.clear();
         }
-        {
-            let mut ifaces = self.interfaces.write().await;
-            ifaces.clear();
+        self.interfaces.clear_for_reconfigure(None).await?;
+        match tokio::time::timeout(self.control_timeout, self.device.reset().into_future()).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(map_nusb_error(err)),
+            Err(_) => {
+                warn!(
+                    timeout_ms = self.control_timeout.as_millis() as u64,
+                    "native nusb device reset timed out"
+                );
+                Err(UsbTransferError::Timeout)
+            }
         }
-        self.device.reset().await.map_err(map_nusb_error)
     }
 }
 
@@ -1092,6 +1570,16 @@ fn map_transfer_type(t: TransferType) -> EndpointKind {
     }
 }
 
+fn map_control_transfer_error(err: TransferError, cancel: &CancellationToken) -> UsbTransferError {
+    match err {
+        // `nusb` maps OS control timeouts (e.g. macOS kIOUSBTransactionTimeout, Linux ETIMEDOUT,
+        // Windows ERROR_SEM_TIMEOUT) to `TransferError::Cancelled`. When the URB was not unlinked
+        // via `cancel`, report `-ETIMEDOUT` (`-110`) instead of `-ECONNRESET` (`-104`).
+        TransferError::Cancelled if !cancel.is_cancelled() => UsbTransferError::Timeout,
+        other => map_transfer_error(other),
+    }
+}
+
 fn map_transfer_error(err: TransferError) -> UsbTransferError {
     match err {
         TransferError::Cancelled => UsbTransferError::Cancelled,
@@ -1116,5 +1604,339 @@ fn map_nusb_error(err: nusb::Error) -> UsbTransferError {
             UsbTransferError::Fault(err.to_string())
         }
         _ => UsbTransferError::Fault(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tailcable_usbip_proto::urb_status;
+    use tokio::sync::Notify;
+
+    #[derive(Debug, Clone)]
+    struct FakeClaimError {
+        kind: nusb::ErrorKind,
+        msg: &'static str,
+    }
+
+    impl fmt::Display for FakeClaimError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl ClaimError for FakeClaimError {
+        fn kind(&self) -> nusb::ErrorKind {
+            self.kind
+        }
+
+        fn into_transfer_error(self) -> UsbTransferError {
+            match self.kind {
+                nusb::ErrorKind::Disconnected => UsbTransferError::Disconnected,
+                nusb::ErrorKind::NotFound => UsbTransferError::InvalidArgument(self.msg.into()),
+                nusb::ErrorKind::Unsupported => UsbTransferError::Unsupported(self.msg.into()),
+                _ => UsbTransferError::Fault(self.msg.into()),
+            }
+        }
+    }
+
+    #[test]
+    fn test_idempotent_set_configuration_policy() {
+        // Windows/macOS: matching active configuration is an idempotent no-op.
+        assert!(is_idempotent_active_configuration(Some(1), 1, true));
+        assert!(is_idempotent_active_configuration(Some(2), 2, true));
+        // Switching to a different configuration or configuring an unconfigured device runs natively.
+        assert!(!is_idempotent_active_configuration(Some(1), 2, true));
+        assert!(!is_idempotent_active_configuration(Some(1), 0, true));
+        assert!(!is_idempotent_active_configuration(None, 1, true));
+        // Linux: always issues real set_configuration.
+        assert!(!is_idempotent_active_configuration(Some(1), 1, false));
+        // Verify compile-time platform flag matches requirement on macOS/Windows.
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        const {
+            assert!(IDEMPOTENT_SET_CONFIGURATION);
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        const {
+            assert!(!IDEMPOTENT_SET_CONFIGURATION);
+        }
+    }
+
+    #[test]
+    fn test_retry_claim_policy_matrix() {
+        // macOS / Windows: never retry because detach_and_claim == claim.
+        assert!(!should_retry_claim_after_detach_error(
+            nusb::ErrorKind::Busy,
+            false
+        ));
+        assert!(!should_retry_claim_after_detach_error(
+            nusb::ErrorKind::PermissionDenied,
+            false
+        ));
+        assert!(!should_retry_claim_after_detach_error(
+            nusb::ErrorKind::Other,
+            false
+        ));
+
+        // Linux: never retry Busy, Disconnected, or NotFound; retry PermissionDenied/Other.
+        assert!(!should_retry_claim_after_detach_error(
+            nusb::ErrorKind::Busy,
+            true
+        ));
+        assert!(!should_retry_claim_after_detach_error(
+            nusb::ErrorKind::Disconnected,
+            true
+        ));
+        assert!(!should_retry_claim_after_detach_error(
+            nusb::ErrorKind::NotFound,
+            true
+        ));
+        assert!(should_retry_claim_after_detach_error(
+            nusb::ErrorKind::PermissionDenied,
+            true
+        ));
+        assert!(should_retry_claim_after_detach_error(
+            nusb::ErrorKind::Other,
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_claim_busy_does_not_retry_on_macos_windows_or_linux() {
+        for is_linux in [false, true] {
+            let detach_calls = Arc::new(AtomicUsize::new(0));
+            let claim_calls = Arc::new(AtomicUsize::new(0));
+            let cancel = CancellationToken::new();
+
+            let d = Arc::clone(&detach_calls);
+            let c = Arc::clone(&claim_calls);
+            let res: Result<u8, UsbTransferError> = claim_with_policy(
+                0,
+                ClaimOptions {
+                    timeout: Duration::from_secs(1),
+                    cancel: &cancel,
+                    is_linux,
+                },
+                || async move {
+                    d.fetch_add(1, Ordering::SeqCst);
+                    Err(FakeClaimError {
+                        kind: nusb::ErrorKind::Busy,
+                        msg: "kIOReturnExclusiveAccess",
+                    })
+                },
+                || async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(0u8)
+                },
+            )
+            .await;
+
+            assert!(matches!(res, Err(UsbTransferError::Fault(_))));
+            assert_eq!(detach_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                claim_calls.load(Ordering::SeqCst),
+                0,
+                "Busy must never trigger a duplicate claim_interface retry (is_linux={is_linux})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_claim_linux_retries_non_terminal_error_and_succeeds() {
+        let detach_calls = Arc::new(AtomicUsize::new(0));
+        let claim_calls = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+
+        let d = Arc::clone(&detach_calls);
+        let c = Arc::clone(&claim_calls);
+        let res: Result<u8, UsbTransferError> = claim_with_policy(
+            1,
+            ClaimOptions {
+                timeout: Duration::from_secs(1),
+                cancel: &cancel,
+                is_linux: true,
+            },
+            || async move {
+                d.fetch_add(1, Ordering::SeqCst);
+                Err(FakeClaimError {
+                    kind: nusb::ErrorKind::PermissionDenied,
+                    msg: "detach ioctl denied",
+                })
+            },
+            || async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(1u8)
+            },
+        )
+        .await;
+
+        assert_eq!(res, Ok(1));
+        assert_eq!(detach_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(claim_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_interface_cache_claim_does_not_hold_global_lock_and_respects_cancel_and_generation(
+    ) {
+        let cache = Arc::new(InterfaceCache::<u8>::new());
+        let claim0_started = Arc::new(Notify::new());
+        let release_claim0 = Arc::new(Notify::new());
+
+        // Start a stalled claim on interface 0.
+        let cache_bg = Arc::clone(&cache);
+        let started_bg = Arc::clone(&claim0_started);
+        let release_bg = Arc::clone(&release_claim0);
+        let cancel0 = CancellationToken::new();
+        let cancel0_bg = cancel0.clone();
+
+        let claim0_task = tokio::spawn(async move {
+            cache_bg
+                .ensure_claimed(
+                    0,
+                    ClaimOptions {
+                        timeout: Duration::from_secs(5),
+                        cancel: &cancel0_bg,
+                        is_linux: false,
+                    },
+                    || async move {
+                        started_bg.notify_one();
+                        release_bg.notified().await;
+                        Ok::<u8, FakeClaimError>(0)
+                    },
+                    || async { unreachable!("should not retry") },
+                    |_| {},
+                )
+                .await
+        });
+
+        claim0_started.notified().await;
+
+        // While interface 0 is blocked inside OS claim_interface:
+        // 1. Claiming interface 1 succeeds immediately (global lock NOT held).
+        let cancel1 = CancellationToken::new();
+        let claimed1 = tokio::time::timeout(
+            Duration::from_millis(200),
+            cache.ensure_claimed(
+                1,
+                ClaimOptions {
+                    timeout: Duration::from_secs(1),
+                    cancel: &cancel1,
+                    is_linux: false,
+                },
+                || async { Ok::<u8, FakeClaimError>(1) },
+                || async { unreachable!("should not retry") },
+                |_| {},
+            ),
+        )
+        .await
+        .expect("claiming interface 1 must not block on interface 0")
+        .unwrap();
+        assert_eq!(claimed1, 1);
+
+        // 2. Reading cached interfaces succeeds immediately.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), cache.get(1))
+                .await
+                .expect("interfaces.read() must not block on stalled claim"),
+            Some(1)
+        );
+
+        // 3. Clearing for reconfigure (e.g. SET_CONFIGURATION) succeeds immediately and bumps
+        //    config_generation so when claim0 finishes later it does NOT insert a stale handle.
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            cache.clear_for_reconfigure(None),
+        )
+        .await
+        .expect("clear_for_reconfigure must not block on stalled claim")
+        .unwrap();
+
+        // Release claim0: stale handle must be dropped and rejected with Cancelled.
+        release_claim0.notify_one();
+        let res0 = claim0_task.await.unwrap();
+        assert_eq!(res0, Err(UsbTransferError::Cancelled));
+        assert_eq!(cache.get(0).await, None);
+
+        // 4. Cancelling a stalled claim returns Cancelled immediately without waiting for timeout.
+        let claim2_started = Arc::new(Notify::new());
+        let cache_bg2 = Arc::clone(&cache);
+        let started_bg2 = Arc::clone(&claim2_started);
+        let cancel2 = CancellationToken::new();
+        let cancel2_bg = cancel2.clone();
+        let claim2_task = tokio::spawn(async move {
+            cache_bg2
+                .ensure_claimed(
+                    2,
+                    ClaimOptions {
+                        timeout: Duration::from_secs(10),
+                        cancel: &cancel2_bg,
+                        is_linux: false,
+                    },
+                    || async move {
+                        started_bg2.notify_one();
+                        std::future::pending::<Result<u8, FakeClaimError>>().await
+                    },
+                    || async { unreachable!() },
+                    |_| {},
+                )
+                .await
+        });
+
+        claim2_started.notified().await;
+        cancel2.cancel();
+        let res2 = tokio::time::timeout(Duration::from_millis(200), claim2_task)
+            .await
+            .expect("cancelled claim must exit immediately")
+            .unwrap();
+        assert_eq!(res2, Err(UsbTransferError::Cancelled));
+
+        // 5. Stalled claim without cancel hits bounded timeout (-ETIMEDOUT / -110).
+        let cancel3 = CancellationToken::new();
+        let res3 = cache
+            .ensure_claimed(
+                3,
+                ClaimOptions {
+                    timeout: Duration::from_millis(30),
+                    cancel: &cancel3,
+                    is_linux: false,
+                },
+                || async { std::future::pending::<Result<u8, FakeClaimError>>().await },
+                || async { unreachable!() },
+                |_| {},
+            )
+            .await;
+        assert_eq!(res3, Err(UsbTransferError::Timeout));
+        assert_eq!(res3.unwrap_err().to_urb_status(), urb_status::ETIMEDOUT);
+    }
+
+    #[tokio::test]
+    async fn test_control_safety_timeout_maps_to_etimedout_110() {
+        let cancel = CancellationToken::new();
+
+        // Safety timeout = control_timeout + 500ms. Use control_timeout = 10ms -> ~510ms cap.
+        let res: Result<Bytes, UsbTransferError> = await_control_with_safety_timeout(
+            std::future::pending::<Result<Bytes, UsbTransferError>>(),
+            Duration::from_millis(10),
+            &cancel,
+        )
+        .await;
+        assert_eq!(res, Err(UsbTransferError::Timeout));
+        assert_eq!(res.unwrap_err().to_urb_status(), urb_status::ETIMEDOUT);
+        assert_eq!(urb_status::ETIMEDOUT, -110);
+
+        // OS TransferError::Cancelled when URB was NOT unlinked maps to Timeout (-110).
+        let uncancelled = CancellationToken::new();
+        let err = map_control_transfer_error(TransferError::Cancelled, &uncancelled);
+        assert_eq!(err, UsbTransferError::Timeout);
+        assert_eq!(err.to_urb_status(), -110);
+
+        // OS TransferError::Cancelled when URB WAS unlinked maps to Cancelled (-104).
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = map_control_transfer_error(TransferError::Cancelled, &cancelled);
+        assert_eq!(err, UsbTransferError::Cancelled);
+        assert_eq!(err.to_urb_status(), urb_status::ECONNRESET);
     }
 }
