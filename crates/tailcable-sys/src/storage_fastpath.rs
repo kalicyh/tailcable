@@ -1752,26 +1752,51 @@ pub async fn unmount_webdav_volume(mount_path: &Path, webdav_url: &str) -> Resul
     }
 }
 
+/// Normalizes a macOS mount path purely in memory (zero filesystem syscalls)
+/// so comparing `/sbin/mount` entries against a target mountpoint never triggers
+/// `stat()`/`realpath()` VFS up-calls into a stalled `webdavfs` mount.
+///
+/// - Trims trailing `/` (preserving `"/"`).
+/// - Maps macOS's `/private/{tmp,var,etc}` symlink prefixes to `/{tmp,var,etc}`.
+pub fn normalize_macos_mount_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    let base = if trimmed.is_empty() { "/" } else { trimmed };
+
+    for prefix in ["/private/tmp", "/private/var", "/private/etc"] {
+        if base == prefix {
+            return prefix
+                .strip_prefix("/private")
+                .unwrap_or(prefix)
+                .to_string();
+        }
+        if let Some(rest) = base.strip_prefix(prefix) {
+            if rest.starts_with('/') {
+                let short = prefix.strip_prefix("/private").unwrap_or(prefix);
+                return format!("{short}{rest}");
+            }
+        }
+    }
+    base.to_string()
+}
+
 #[cfg(target_os = "macos")]
 async fn macos_is_mountpoint(target: &Path) -> bool {
-    let Ok(out) = tokio::process::Command::new("/sbin/mount")
-        .kill_on_drop(true)
-        .output()
-        .await
-    else {
+    use std::time::Duration;
+
+    let mut cmd = tokio::process::Command::new("/sbin/mount");
+    cmd.kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(3), cmd.output()).await else {
         return false;
     };
     if !out.status.success() {
         return false;
     }
-    let canonical_target = std::fs::canonicalize(target).ok();
+    let normalized_target = normalize_macos_mount_path(target);
     let mounts = parse_macos_mount_output(&String::from_utf8_lossy(&out.stdout));
-    mounts.iter().any(|(_, mpath)| {
-        mpath == target
-            || canonical_target.as_ref().is_some_and(|c| {
-                c == mpath || std::fs::canonicalize(mpath).ok().as_ref() == Some(c)
-            })
-    })
+    mounts
+        .iter()
+        .any(|(_, mpath)| normalize_macos_mount_path(mpath) == normalized_target)
 }
 
 #[cfg(target_os = "macos")]
@@ -1803,6 +1828,17 @@ async fn mount_webdav_macos(url: &str, display_name: &str, slot_id: &str) -> Sto
             candidate = root.join(format!("{with_slot}-{idx}"));
             idx += 1;
         }
+    }
+    if macos_is_mountpoint(&candidate).await {
+        return StorageMountInfo {
+            mount_path: None,
+            webdav_url: url.to_string(),
+            volume_name: display_name.to_string(),
+            auto_mounted: false,
+            note: Some(format!(
+                "all mountpoint slots for `{display_name}` are currently active; connect manually in Finder with {url}"
+            )),
+        };
     }
 
     if let Err(e) = std::fs::create_dir_all(&candidate) {
@@ -1849,7 +1885,9 @@ async fn mount_webdav_macos(url: &str, display_name: &str, slot_id: &str) -> Sto
             }
         }
         Ok(Ok(out)) => {
-            let _ = std::fs::remove_dir(&candidate);
+            if !macos_is_mountpoint(&candidate).await {
+                let _ = std::fs::remove_dir(&candidate);
+            }
             let detail = format!(
                 "{} {}",
                 String::from_utf8_lossy(&out.stderr).trim(),
@@ -1869,7 +1907,9 @@ async fn mount_webdav_macos(url: &str, display_name: &str, slot_id: &str) -> Sto
             }
         }
         Ok(Err(e)) => {
-            let _ = std::fs::remove_dir(&candidate);
+            if !macos_is_mountpoint(&candidate).await {
+                let _ = std::fs::remove_dir(&candidate);
+            }
             StorageMountInfo {
                 mount_path: None,
                 webdav_url: url.to_string(),
@@ -1881,7 +1921,9 @@ async fn mount_webdav_macos(url: &str, display_name: &str, slot_id: &str) -> Sto
             }
         }
         Err(_) => {
-            let _ = std::fs::remove_dir(&candidate);
+            if !macos_is_mountpoint(&candidate).await {
+                let _ = std::fs::remove_dir(&candidate);
+            }
             StorageMountInfo {
                 mount_path: None,
                 webdav_url: url.to_string(),
@@ -1901,20 +1943,35 @@ async fn unmount_webdav_macos(mount_path: &Path) -> Result<()> {
     use tokio::process::Command as AsyncCommand;
 
     if macos_is_mountpoint(mount_path).await {
+        // Step 1: Gentle `/sbin/umount` with a short 2.5s budget.
         let mut umount_cmd = AsyncCommand::new("/sbin/umount");
         umount_cmd.arg(mount_path).kill_on_drop(true);
         let umount_ok = matches!(
-            tokio::time::timeout(Duration::from_secs(8), umount_cmd.output()).await,
+            tokio::time::timeout(Duration::from_millis(2500), umount_cmd.output()).await,
             Ok(Ok(out)) if out.status.success()
         );
 
-        if !umount_ok && macos_is_mountpoint(mount_path).await {
+        // Step 2: Fast kernel `MNT_FORCE` via `/sbin/umount -f` (3s budget) so a
+        // dead upstream `webdavfs` unmounts in milliseconds without VFS stalls.
+        let force_umount_ok = if !umount_ok && macos_is_mountpoint(mount_path).await {
+            let mut force_cmd = AsyncCommand::new("/sbin/umount");
+            force_cmd.arg("-f").arg(mount_path).kill_on_drop(true);
+            matches!(
+                tokio::time::timeout(Duration::from_secs(3), force_cmd.output()).await,
+                Ok(Ok(out)) if out.status.success()
+            )
+        } else {
+            umount_ok
+        };
+
+        // Step 3: Final fallback to `/usr/sbin/diskutil unmount force` (5s budget).
+        if !force_umount_ok && macos_is_mountpoint(mount_path).await {
             let mut diskutil_cmd = AsyncCommand::new("/usr/sbin/diskutil");
             diskutil_cmd
                 .args(["unmount", "force"])
                 .arg(mount_path)
                 .kill_on_drop(true);
-            let out = tokio::time::timeout(Duration::from_secs(8), diskutil_cmd.output())
+            let out = tokio::time::timeout(Duration::from_secs(5), diskutil_cmd.output())
                 .await
                 .map_err(|_| {
                     SysError::FastPath(format!(
@@ -1939,10 +1996,9 @@ async fn unmount_webdav_macos(mount_path: &Path) -> Result<()> {
         )));
     }
 
-    // Strictly remove ONLY an empty mountpoint directory (never `remove_dir_all`).
-    if mount_path.exists() {
-        let _ = std::fs::remove_dir(mount_path);
-    }
+    // Strictly remove ONLY an empty mountpoint directory (never `remove_dir_all`),
+    // and only after VFS-free `macos_is_mountpoint` confirmed it is unmounted.
+    let _ = std::fs::remove_dir(mount_path);
     Ok(())
 }
 
@@ -2744,6 +2800,45 @@ mod tests {
             )
             .is_err(),
             "non-ASCII UTF-8 after VID_ must not panic and trailing conflicting VID:PID must still be detected"
+        );
+    }
+
+    #[test]
+    fn normalize_macos_mount_path_handles_private_prefixes_spaces_and_trailing_slashes() {
+        assert_eq!(normalize_macos_mount_path(Path::new("/")), "/");
+        assert_eq!(normalize_macos_mount_path(Path::new("///")), "/");
+        assert_eq!(
+            normalize_macos_mount_path(Path::new("/Users/kalicyh/TailCable/Drives/Drive E")),
+            "/Users/kalicyh/TailCable/Drives/Drive E"
+        );
+        assert_eq!(
+            normalize_macos_mount_path(Path::new("/Users/kalicyh/TailCable/Drives/Drive E/")),
+            "/Users/kalicyh/TailCable/Drives/Drive E"
+        );
+        assert_eq!(
+            normalize_macos_mount_path(Path::new("/private/tmp/tc/Drive E/")),
+            normalize_macos_mount_path(Path::new("/tmp/tc/Drive E"))
+        );
+        assert_eq!(
+            normalize_macos_mount_path(Path::new("/private/tmp")),
+            "/tmp"
+        );
+        assert_eq!(
+            normalize_macos_mount_path(Path::new("/private/var/folders/ab/Drives/我的U盘")),
+            "/var/folders/ab/Drives/我的U盘"
+        );
+        assert_eq!(
+            normalize_macos_mount_path(Path::new("/private/var/")),
+            "/var"
+        );
+        assert_eq!(
+            normalize_macos_mount_path(Path::new("/private/etc/hosts")),
+            "/etc/hosts"
+        );
+        // Must not strip unrelated sibling prefixes like `/private/tmp2/...`
+        assert_eq!(
+            normalize_macos_mount_path(Path::new("/private/tmp2/foo")),
+            "/private/tmp2/foo"
         );
     }
 

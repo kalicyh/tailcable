@@ -1528,11 +1528,27 @@ impl StorageFastPathBridgeHandle {
                         {
                             Ok(g)
                         }
-                        _ => tokio::select! {
-                            biased;
-                            _ = conn_cancel.cancelled() => return,
-                            res = conn_client.request_fast_path(&conn_slot, FastPathKind::Storage) => res,
-                        },
+                        _ => {
+                            tokio::select! {
+                                biased;
+                                _ = conn_cancel.cancelled() => {
+                                    send_storage_503_and_close(&mut local_stream).await;
+                                    return;
+                                }
+                                timed = tokio::time::timeout(
+                                    STORAGE_UPSTREAM_TIMEOUT,
+                                    conn_client.request_fast_path(&conn_slot, FastPathKind::Storage),
+                                ) => {
+                                    match timed {
+                                        Ok(res) => res,
+                                        Err(_) => Err(DaemonError::UsbIp(
+                                            "timed out requesting Storage Fast-Path token from host"
+                                                .to_string(),
+                                        )),
+                                    }
+                                }
+                            }
+                        }
                     };
 
                     let grant = match grant {
@@ -1543,14 +1559,29 @@ impl StorageFastPathBridgeHandle {
                                 error = %err,
                                 "failed to mint Storage Fast-Path session token for WebDAV connection"
                             );
+                            send_storage_503_and_close(&mut local_stream).await;
                             return;
                         }
                     };
 
                     let mut mesh_stream = match tokio::select! {
                         biased;
-                        _ = conn_cancel.cancelled() => return,
-                        res = conn_transport.dial(&conn_peer, grant.data_port) => res,
+                        _ = conn_cancel.cancelled() => {
+                            send_storage_503_and_close(&mut local_stream).await;
+                            return;
+                        }
+                        timed = tokio::time::timeout(
+                            STORAGE_UPSTREAM_TIMEOUT,
+                            conn_transport.dial(&conn_peer, grant.data_port),
+                        ) => {
+                            match timed {
+                                Ok(res) => res,
+                                Err(_) => Err(tailcable_net::NetError::Timeout(
+                                    "timed out dialing Host Data Plane for Storage Fast-Path"
+                                        .to_string(),
+                                )),
+                            }
+                        }
                     } {
                         Ok(s) => s,
                         Err(err) => {
@@ -1560,6 +1591,7 @@ impl StorageFastPathBridgeHandle {
                                 error = %err,
                                 "failed to dial Host Data Plane for Storage Fast-Path connection"
                             );
+                            send_storage_503_and_close(&mut local_stream).await;
                             return;
                         }
                     };
@@ -1571,8 +1603,21 @@ impl StorageFastPathBridgeHandle {
                     );
                     let hs_res = tokio::select! {
                         biased;
-                        _ = conn_cancel.cancelled() => return,
-                        res = write_data_handshake(&mut mesh_stream, &hs) => res,
+                        _ = conn_cancel.cancelled() => {
+                            send_storage_503_and_close(&mut local_stream).await;
+                            return;
+                        }
+                        timed = tokio::time::timeout(
+                            STORAGE_UPSTREAM_TIMEOUT,
+                            write_data_handshake(&mut mesh_stream, &hs),
+                        ) => {
+                            match timed {
+                                Ok(res) => res.map_err(DaemonError::from),
+                                Err(_) => Err(DaemonError::UsbIp(
+                                    "timed out writing Storage Fast-Path handshake".to_string(),
+                                )),
+                            }
+                        }
                     };
                     if let Err(err) = hs_res {
                         warn!(
@@ -1580,6 +1625,7 @@ impl StorageFastPathBridgeHandle {
                             error = %err,
                             "failed to write Storage Fast-Path handshake"
                         );
+                        send_storage_503_and_close(&mut local_stream).await;
                         return;
                     }
 
@@ -1672,6 +1718,19 @@ impl Drop for StorageFastPathBridgeHandle {
             task.abort();
         }
     }
+}
+
+const STORAGE_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
+const STORAGE_503_RESPONSE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+async fn send_storage_503_and_close(stream: &mut TcpStream) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        stream.write_all(STORAGE_503_RESPONSE),
+    )
+    .await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), stream.shutdown()).await;
 }
 
 fn trace_storage_conn(remote_client: SocketAddr, busid: &str) {

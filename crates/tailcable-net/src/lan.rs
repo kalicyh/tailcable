@@ -51,8 +51,10 @@ pub const LAN_CONFIRM_PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 /// Default interval between background TCP liveness probes for paired LAN peers (2 seconds).
 pub const DEFAULT_LAN_LIVENESS_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Default TCP connect timeout per background LAN peer liveness probe (800 ms).
-pub const DEFAULT_LAN_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+/// Default TCP connect timeout per background LAN peer liveness probe (1.5 seconds).
+pub const DEFAULT_LAN_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+const LAN_LIVENESS_MAX_CONSECUTIVE_TIMEOUTS: u32 = 2;
 
 const LAN_DISCOVERY_INTERVAL: Duration = Duration::from_millis(1500);
 const LAN_BEACON_MAGIC: &str = "tailcable-lan-v1";
@@ -256,6 +258,7 @@ struct ProbeState {
     last_checked: Instant,
     last_ok: Option<Instant>,
     rtt_ms: Option<f32>,
+    consecutive_timeouts: u32,
 }
 
 #[derive(Debug, Default)]
@@ -292,6 +295,7 @@ impl LanSharedState {
                 last_checked: now,
                 last_ok: Some(now),
                 rtt_ms: resolved_rtt,
+                consecutive_timeouts: 0,
             },
         );
     }
@@ -305,6 +309,7 @@ impl LanSharedState {
                 last_checked: now,
                 last_ok: prev_ok,
                 rtt_ms: None,
+                consecutive_timeouts: 0,
             },
         );
     }
@@ -1420,12 +1425,13 @@ impl MeshTransport for LanTransport {
                 node_id: peer.node_id.clone(),
                 secret,
                 ip: target_ip,
+                fallback_ip: None,
                 control_port: disc.map(|d| d.control_port).unwrap_or(peer.control_port),
                 pair_port: disc.map(|d| d.pair_port).unwrap_or(peer.pair_port),
             }
         };
 
-        if let ProbeOutcome::Reachable { port, rtt_ms } =
+        if let ProbeOutcome::Reachable { port, rtt_ms, .. } =
             authenticated_probe_peer(&target, PING_PROBE_TIMEOUT).await
         {
             let mut guard = lock_unpoison(&self.state);
@@ -2435,6 +2441,7 @@ struct PeerProbeTarget {
     node_id: String,
     secret: [u8; 32],
     ip: IpAddr,
+    fallback_ip: Option<IpAddr>,
     control_port: u16,
     pair_port: u16,
 }
@@ -2452,6 +2459,7 @@ enum PortProbeOutcome {
 
 enum ProbeOutcome {
     Reachable {
+        ip: IpAddr,
         port: u16,
         rtt_ms: f32,
     },
@@ -2510,6 +2518,10 @@ async fn probe_paired_peers_once(state: &Arc<Mutex<LanSharedState>>, probe_timeo
             if let Ok(secret) = peer.secret_bytes() {
                 let disc = guard.discovered.get(&peer.node_id);
                 let ip = disc.map(|d| d.lan_ip).unwrap_or(peer.last_ip);
+                let fallback_ip = disc
+                    .map(|d| d.lan_ip)
+                    .filter(|&disc_ip| disc_ip != peer.last_ip)
+                    .map(|_| peer.last_ip);
                 let control_port = disc
                     .map(|d| d.control_port)
                     .filter(|&p| p > 0)
@@ -2523,6 +2535,7 @@ async fn probe_paired_peers_once(state: &Arc<Mutex<LanSharedState>>, probe_timeo
                     node_id: peer.node_id,
                     secret,
                     ip,
+                    fallback_ip,
                     control_port,
                     pair_port,
                 });
@@ -2575,24 +2588,49 @@ async fn probe_paired_peers_once(state: &Arc<Mutex<LanSharedState>>, probe_timeo
             continue;
         }
         match outcome {
-            ProbeOutcome::Reachable { rtt_ms, .. } => {
+            ProbeOutcome::Reachable { ip, rtt_ms, .. } => {
+                let is_valid_lan_or_loopback = match ip {
+                    IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+                    IpAddr::V6(v6) => v6.is_loopback(),
+                };
+                if is_valid_lan_or_loopback {
+                    let changed = guard.paired.get_mut(&node_id).is_some_and(|peer| {
+                        if peer.last_ip != ip {
+                            peer.last_ip = ip;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        let _ = guard.persist_paired_locked();
+                    }
+                }
                 guard.mark_peer_reachable(&node_id, Some(rtt_ms), finished_at);
             }
             ProbeOutcome::Refused => {
                 // Explicit TCP RST on all ports proves no TailCable daemon is listening:
-                // immediately evict any cached UDP beacon and mark offline.
+                // immediately evict any cached UDP beacon and mark offline (zero hysteresis).
                 guard.discovered.remove(&node_id);
                 guard.mark_peer_unreachable(&node_id, finished_at);
             }
             ProbeOutcome::Unreachable => {
-                // Only keep reachable if a fresh UDP beacon genuinely arrived AFTER this
-                // probe started; never let a stale pre-probe beacon keep a dead peer green.
+                // If a fresh UDP beacon genuinely arrived AFTER this probe started, keep
+                // reachable and reset consecutive timeout counter.
                 let fresh_beacon_arrived = guard
                     .discovered
                     .get(&node_id)
                     .is_some_and(|d| d.last_seen > probe_started_at);
                 if fresh_beacon_arrived {
                     guard.mark_peer_reachable(&node_id, None, finished_at);
+                } else if let Some(prev) = guard.probe_reachable.get_mut(&node_id).filter(|p| {
+                    p.reachable
+                        && p.consecutive_timeouts + 1 < LAN_LIVENESS_MAX_CONSECUTIVE_TIMEOUTS
+                }) {
+                    // Single transient timeout on an already-online peer (e.g. Wi-Fi power-save
+                    // or busy WebDAV transfer): absorb 1 miss before declaring offline.
+                    prev.consecutive_timeouts += 1;
+                    prev.last_checked = finished_at;
                 } else {
                     guard.discovered.remove(&node_id);
                     guard.mark_peer_unreachable(&node_id, finished_at);
@@ -2614,15 +2652,39 @@ async fn authenticated_probe_peer(
     target: &PeerProbeTarget,
     probe_timeout: Duration,
 ) -> ProbeOutcome {
+    let primary = authenticated_probe_peer_at_ip(target, target.ip, probe_timeout).await;
+    if matches!(primary, ProbeOutcome::Reachable { .. }) {
+        return primary;
+    }
+
+    if let Some(fallback_ip) = target.fallback_ip {
+        let secondary = authenticated_probe_peer_at_ip(target, fallback_ip, probe_timeout).await;
+        if matches!(secondary, ProbeOutcome::Reachable { .. }) {
+            return secondary;
+        }
+        return match (primary, secondary) {
+            (ProbeOutcome::Refused, ProbeOutcome::Refused) => ProbeOutcome::Refused,
+            _ => ProbeOutcome::Unreachable,
+        };
+    }
+
+    primary
+}
+
+async fn authenticated_probe_peer_at_ip(
+    target: &PeerProbeTarget,
+    ip: IpAddr,
+    probe_timeout: Duration,
+) -> ProbeOutcome {
     let deadline = Instant::now() + probe_timeout;
     let mut attempted = 0usize;
     let mut refused = 0usize;
 
     if target.control_port > 0 {
         attempted += 1;
-        match authenticated_probe_control_port(target, probe_timeout).await {
+        match authenticated_probe_control_port(target, ip, probe_timeout).await {
             PortProbeOutcome::Reachable { port, rtt_ms } => {
-                return ProbeOutcome::Reachable { port, rtt_ms };
+                return ProbeOutcome::Reachable { ip, port, rtt_ms };
             }
             PortProbeOutcome::TimedOut => return ProbeOutcome::Unreachable,
             PortProbeOutcome::Refused => {
@@ -2638,9 +2700,9 @@ async fn authenticated_probe_peer(
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
             attempted += 1;
-            match authenticated_probe_pair_port(target, remaining).await {
+            match authenticated_probe_pair_port(target, ip, remaining).await {
                 PortProbeOutcome::Reachable { port, rtt_ms } => {
-                    return ProbeOutcome::Reachable { port, rtt_ms };
+                    return ProbeOutcome::Reachable { ip, port, rtt_ms };
                 }
                 PortProbeOutcome::Refused => {
                     refused += 1;
@@ -2659,11 +2721,12 @@ async fn authenticated_probe_peer(
 
 async fn authenticated_probe_control_port(
     target: &PeerProbeTarget,
+    ip: IpAddr,
     timeout: Duration,
 ) -> PortProbeOutcome {
     let t0 = Instant::now();
     let deadline = t0 + timeout;
-    let addr = SocketAddr::new(target.ip, target.control_port);
+    let addr = SocketAddr::new(ip, target.control_port);
 
     let mut stream = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
@@ -2735,11 +2798,12 @@ async fn authenticated_probe_control_port(
 
 async fn authenticated_probe_pair_port(
     target: &PeerProbeTarget,
+    ip: IpAddr,
     timeout: Duration,
 ) -> PortProbeOutcome {
     let t0 = Instant::now();
     let deadline = t0 + timeout;
-    let addr = SocketAddr::new(target.ip, target.pair_port);
+    let addr = SocketAddr::new(ip, target.pair_port);
 
     let mut stream = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
@@ -2880,10 +2944,16 @@ async fn send_lan_goodbye_beacon(
 
     let mcast_target = SocketAddr::from((LAN_MULTICAST_ADDR, cfg.discovery_port));
     let bcast_target = SocketAddr::from((Ipv4Addr::BROADCAST, cfg.discovery_port));
+    let subnet_bcasts = detect_local_lan_broadcast_addrs();
     // Send two rapid bursts (~2ms apart, < 5ms total) to guard Wi-Fi/LAN against single UDP drop.
     for burst in 0..2 {
         let _ = udp.send_to(&bytes, mcast_target).await;
         let _ = udp.send_to(&bytes, bcast_target).await;
+        for &bcast in &subnet_bcasts {
+            let _ = udp
+                .send_to(&bytes, SocketAddr::from((bcast, cfg.discovery_port)))
+                .await;
+        }
         for &peer_ip in known_peer_ips {
             let _ = udp
                 .send_to(&bytes, SocketAddr::from((peer_ip, cfg.discovery_port)))
@@ -2956,6 +3026,11 @@ async fn run_discovery_loop(
             _ = interval.tick() => {
                 let _ = socket.send_to(&beacon_bytes, mcast_target).await;
                 let _ = socket.send_to(&beacon_bytes, bcast_target).await;
+                for bcast in detect_local_lan_broadcast_addrs() {
+                    let _ = socket
+                        .send_to(&beacon_bytes, SocketAddr::from((bcast, cfg.discovery_port)))
+                        .await;
+                }
                 let paired_v4_ips: Vec<Ipv4Addr> = {
                     let mut guard = lock_unpoison(&state);
                     guard.prune_stale_discovered(Instant::now());
@@ -3344,15 +3419,114 @@ fn replace_file_from_temp(tmp_path: &Path, dest_path: &Path) -> std::io::Result<
     }
 }
 
-fn is_tailscale_cgnat(ip: Ipv4Addr) -> bool {
-    let octets = ip.octets();
-    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
-}
-
 /// Filters RFC 2544 benchmark / proxy TUN fake-IP space (`198.18.0.0/15`).
+#[cfg(test)]
 fn is_proxy_fake_ip(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
     octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)
+}
+
+/// Identifies virtual, tunnel, VPN, proxy, container, and hypervisor network interfaces
+/// so physical Wi-Fi / Ethernet LAN NICs are strongly preferred over virtual adapters
+/// (such as macOS `feth965`/`bridge100`/`utun*` or Windows Clash/Sing-Box/WSL/VMware NICs).
+fn is_virtual_or_tunnel_interface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower == "lo" || lower == "lo0" {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "utun", "tun", "tap", "wg", "feth", "bridge", "vmenet", "awdl", "llw", "anpi", "ap1",
+        "docker", "br-", "veth", "virbr", "podman", "cni", "flannel", "vboxnet", "vmnet",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    const SUBSTRINGS: &[&str] = &[
+        "tailscale",
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "wintun",
+        "wireguard",
+        "zerotier",
+        "hamachi",
+        "radmin",
+        "loopback",
+        "nekoray",
+        "surge",
+        "loon",
+        "v2ray",
+        "utun",
+        "feth",
+        "vmenet",
+        "bridge",
+        "docker",
+        "vboxnet",
+        "vmnet",
+    ];
+    SUBSTRINGS.iter().any(|s| lower.contains(s))
+}
+
+fn lan_subnet_rank(ip: Ipv4Addr) -> u8 {
+    let [a, b, c, _] = ip.octets();
+    if a == 192 && b == 168 {
+        // Deprioritize VirtualBox host-only (192.168.56.x) & macOS vmnet (192.168.64.x)
+        // below normal home/office 192.168.x.x LAN subnets.
+        if c == 56 || c == 64 {
+            1
+        } else {
+            0
+        }
+    } else if a == 172 && (16..=31).contains(&b) {
+        2
+    } else {
+        // 10.0.0.0/8
+        3
+    }
+}
+
+/// Strictly filters candidates to RFC 1918 private IPv4 addresses, prefers non-virtual
+/// physical NICs over virtual/tunnel adapters, and ranks by subnet preference
+/// (`192.168.x.x` > `172.16.0.0/12` > `10.0.0.0/8`).
+fn rank_and_filter_lan_ipv4s(candidates: &[(String, Ipv4Addr)]) -> Vec<IpAddr> {
+    let mut physical = Vec::new();
+    let mut virtual_only = Vec::new();
+
+    for (name, v4) in candidates {
+        // Hard-reject non-RFC1918 IPv4s (eliminates 28.0.0.1, public IPs, 198.18.0.0/15,
+        // 100.64.0.0/10 Tailscale CGNAT, 169.254.0.0/16 link-local, loopback, multicast).
+        if !v4.is_private() {
+            continue;
+        }
+        if is_virtual_or_tunnel_interface(name) {
+            virtual_only.push(*v4);
+        } else {
+            physical.push(*v4);
+        }
+    }
+
+    let mut chosen = if !physical.is_empty() {
+        physical
+    } else {
+        virtual_only
+    };
+    chosen.sort_by_key(|ip| (lan_subnet_rank(*ip), ip.octets()));
+    chosen.dedup();
+
+    if chosen.is_empty() {
+        vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+    } else {
+        chosen.into_iter().map(IpAddr::V4).collect()
+    }
 }
 
 fn detect_local_lan_ips(bind_ip: IpAddr) -> Vec<IpAddr> {
@@ -3360,33 +3534,52 @@ fn detect_local_lan_ips(bind_ip: IpAddr) -> Vec<IpAddr> {
         return vec![bind_ip];
     }
 
-    let mut ips = Vec::new();
+    let mut candidates = Vec::new();
     if let Ok(ifaces) = if_addrs::get_if_addrs() {
         for iface in ifaces {
             if iface.is_loopback() {
                 continue;
             }
             if let IpAddr::V4(v4) = iface.ip() {
-                if v4.is_loopback()
-                    || v4.is_link_local()
-                    || is_tailscale_cgnat(v4)
-                    || is_proxy_fake_ip(v4)
-                {
-                    continue;
-                }
-                let ip = IpAddr::V4(v4);
-                if !ips.contains(&ip) {
-                    ips.push(ip);
-                }
+                candidates.push((iface.name, v4));
             }
         }
     }
 
-    ips.sort();
-    if ips.is_empty() {
-        ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    rank_and_filter_lan_ipv4s(&candidates)
+}
+
+/// Returns subnet-directed IPv4 broadcast addresses (e.g. `192.168.32.255`) for active
+/// non-virtual RFC 1918 LAN interfaces so UDP discovery & goodbye packets reach the real
+/// Wi-Fi/Ethernet subnet even when a TUN proxy captures the default `0.0.0.0/0` route.
+fn detect_local_lan_broadcast_addrs() -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    let Ok(ifaces) = if_addrs::get_if_addrs() else {
+        return out;
+    };
+    for iface in ifaces {
+        if iface.is_loopback() || is_virtual_or_tunnel_interface(&iface.name) {
+            continue;
+        }
+        if let if_addrs::IfAddr::V4(v4_addr) = iface.addr {
+            let ip = v4_addr.ip;
+            if !ip.is_private() {
+                continue;
+            }
+            let bcast = v4_addr.broadcast.unwrap_or_else(|| {
+                let ip_u32 = u32::from(ip);
+                let mask_u32 = u32::from(v4_addr.netmask);
+                Ipv4Addr::from((ip_u32 & mask_u32) | !mask_u32)
+            });
+            if bcast.is_unspecified() || bcast.is_broadcast() || bcast.is_loopback() {
+                continue;
+            }
+            if !out.contains(&bcast) {
+                out.push(bcast);
+            }
+        }
     }
-    ips
+    out
 }
 
 #[cfg(test)]
@@ -4357,5 +4550,245 @@ mod tests {
         node_b.shutdown().await.expect("shutdown B");
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn lan_ip_ranking_filters_non_rfc1918_and_deprioritizes_virtual_adapters() {
+        // 1. Hard-reject non-RFC1918 IPv4s (proxy TUN 28.0.0.1, fake-IP 198.18.0.1, Tailscale
+        //    CGNAT 100.64.0.1, link-local 169.254.1.1, loopback, public IP).
+        let rejected_only = vec![
+            ("Clash".to_string(), Ipv4Addr::new(28, 0, 0, 1)),
+            ("utun3".to_string(), Ipv4Addr::new(198, 18, 0, 1)),
+            ("utun4".to_string(), Ipv4Addr::new(100, 64, 0, 1)),
+            ("en0".to_string(), Ipv4Addr::new(169, 254, 1, 1)),
+            ("lo0".to_string(), Ipv4Addr::new(127, 0, 0, 1)),
+            ("eth0".to_string(), Ipv4Addr::new(8, 8, 8, 8)),
+        ];
+        assert_eq!(
+            rank_and_filter_lan_ipv4s(&rejected_only),
+            vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        );
+
+        // 2. macOS real topology: `en0` (192.168.32.128) strictly outranks `feth965`
+        //    (10.243.49.174), `bridge100` (192.168.64.1), and `utun5` (10.0.0.2).
+        let mac_candidates = vec![
+            ("feth965".to_string(), Ipv4Addr::new(10, 243, 49, 174)),
+            ("bridge100".to_string(), Ipv4Addr::new(192, 168, 64, 1)),
+            ("utun5".to_string(), Ipv4Addr::new(10, 0, 0, 2)),
+            ("en0".to_string(), Ipv4Addr::new(192, 168, 32, 128)),
+        ];
+        assert_eq!(
+            rank_and_filter_lan_ipv4s(&mac_candidates),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 168, 32, 128))]
+        );
+
+        // 3. Windows real topology: `Wi-Fi` (192.168.32.175) & `Local Area Connection` (172.20.1.5)
+        //    strictly beat Clash (`28.0.0.1`), WSL vEthernet, VMware, and VirtualBox.
+        assert!(!is_virtual_or_tunnel_interface("Local Area Connection"));
+        assert!(!is_virtual_or_tunnel_interface("Wi-Fi"));
+        assert!(is_virtual_or_tunnel_interface("feth965"));
+        assert!(is_virtual_or_tunnel_interface("vEthernet (WSL)"));
+        assert!(is_virtual_or_tunnel_interface("Clash"));
+
+        let win_candidates = vec![
+            ("Clash".to_string(), Ipv4Addr::new(28, 0, 0, 1)),
+            ("vEthernet (WSL)".to_string(), Ipv4Addr::new(172, 25, 80, 1)),
+            (
+                "VMware Network Adapter VMnet8".to_string(),
+                Ipv4Addr::new(192, 168, 100, 1),
+            ),
+            (
+                "VirtualBox Host-Only Network".to_string(),
+                Ipv4Addr::new(192, 168, 56, 1),
+            ),
+            (
+                "Local Area Connection".to_string(),
+                Ipv4Addr::new(172, 20, 1, 5),
+            ),
+            ("Wi-Fi".to_string(), Ipv4Addr::new(192, 168, 32, 175)),
+            ("Ethernet 2".to_string(), Ipv4Addr::new(10, 0, 5, 22)),
+            ("en5".to_string(), Ipv4Addr::new(192, 168, 64, 5)),
+        ];
+        assert_eq!(
+            rank_and_filter_lan_ipv4s(&win_candidates),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(192, 168, 32, 175)),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 64, 5)),
+                IpAddr::V4(Ipv4Addr::new(172, 20, 1, 5)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 5, 22)),
+            ]
+        );
+
+        // 4. Fallback to virtual RFC1918 only when zero physical RFC1918 NICs exist.
+        let virt_only = vec![
+            ("feth965".to_string(), Ipv4Addr::new(10, 243, 49, 174)),
+            ("bridge100".to_string(), Ipv4Addr::new(192, 168, 64, 1)),
+        ];
+        assert_eq!(
+            rank_and_filter_lan_ipv4s(&virt_only),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(192, 168, 64, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 243, 49, 174)),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn lan_liveness_hysteresis_absorbs_single_transient_timeout_while_refused_and_startup_remain_instant(
+    ) {
+        let dir = temp_state_dir("hysteresis");
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Silent-hang TCP listener produces deterministic `ProbeOutcome::Unreachable` (timeout).
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind hang");
+        let hang_port = hang_listener.local_addr().expect("hang addr").port();
+        let hang_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = hang_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        // Closed TCP ports produce deterministic `ProbeOutcome::Refused` (TCP RST).
+        let (closed_ctrl, closed_pair) = {
+            let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+            let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+            (
+                l1.local_addr().expect("a1").port(),
+                l2.local_addr().expect("a2").port(),
+            )
+        };
+
+        let persisted = vec![
+            StoredLanPeer {
+                node_id: "lan-hang-startup".into(),
+                hostname: "Startup-Offline".into(),
+                os: "windows".into(),
+                last_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                control_port: hang_port,
+                data_port: 32400,
+                pair_port: hang_port,
+                shared_secret_hex: encode_hex(&[0x51u8; 32]),
+                paired_at_unix_ms: unix_ms_now(),
+            },
+            StoredLanPeer {
+                node_id: "lan-hang-online".into(),
+                hostname: "Online-Transient".into(),
+                os: "windows".into(),
+                last_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                control_port: hang_port,
+                data_port: 32400,
+                pair_port: hang_port,
+                shared_secret_hex: encode_hex(&[0x52u8; 32]),
+                paired_at_unix_ms: unix_ms_now(),
+            },
+            StoredLanPeer {
+                node_id: "lan-refused-online".into(),
+                hostname: "Online-Refused".into(),
+                os: "windows".into(),
+                last_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                control_port: closed_ctrl,
+                data_port: 32400,
+                pair_port: closed_pair,
+                shared_secret_hex: encode_hex(&[0x53u8; 32]),
+                paired_at_unix_ms: unix_ms_now(),
+            },
+        ];
+        fs::write(
+            dir.join("lan_peers.json"),
+            serde_json::to_vec_pretty(&persisted).expect("write"),
+        )
+        .expect("write peers");
+
+        let lan = LanTransport::new(LanConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: 0,
+            data_port: 0,
+            discovery_port: 0,
+            pair_port: 0,
+            enable_discovery: false,
+        })
+        .with_liveness_probe(false)
+        .with_liveness_probe_timeout(Duration::from_millis(120));
+
+        lan.start(MeshConfig::new("mac-hyst", &dir))
+            .await
+            .expect("start");
+
+        // Mark `lan-hang-online` and `lan-refused-online` as already-online via beacons;
+        // leave `lan-hang-startup` never-online (simulating startup probe of offline peer).
+        {
+            let mut guard = lock_unpoison(&lan.state);
+            let now = Instant::now();
+            guard.ingest_beacon(
+                LanBeacon {
+                    magic: LAN_BEACON_MAGIC.into(),
+                    node_id: "lan-hang-online".into(),
+                    hostname: "Online-Transient".into(),
+                    os: "windows".into(),
+                    control_port: hang_port,
+                    data_port: 32400,
+                    pair_port: hang_port,
+                    goodbye: false,
+                },
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "self-node",
+                now,
+            );
+            guard.ingest_beacon(
+                LanBeacon {
+                    magic: LAN_BEACON_MAGIC.into(),
+                    node_id: "lan-refused-online".into(),
+                    hostname: "Online-Refused".into(),
+                    os: "windows".into(),
+                    control_port: closed_ctrl,
+                    data_port: 32400,
+                    pair_port: closed_pair,
+                    goodbye: false,
+                },
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "self-node",
+                now,
+            );
+        }
+
+        // Probe #1:
+        // - `lan-hang-startup` (never online) -> offline on 1st probe!
+        // - `lan-hang-online` (was online) -> absorbs 1st transient timeout and STAYS online!
+        // - `lan-refused-online` (was online, TCP RST) -> offline IMMEDIATELY on 1st probe!
+        lan.probe_paired_peers_now().await;
+        let peers_1 = lan.peers().await.expect("peers 1");
+        let is_online = |peers: &[MeshPeer], id: &str| {
+            peers
+                .iter()
+                .find(|p| p.node_id == id)
+                .expect("peer present")
+                .online
+        };
+        assert!(
+            !is_online(&peers_1, "lan-hang-startup"),
+            "startup never-online peer must be offline on 1st timeout"
+        );
+        assert!(
+            is_online(&peers_1, "lan-hang-online"),
+            "already-online peer must survive 1st transient timeout"
+        );
+        assert!(
+            !is_online(&peers_1, "lan-refused-online"),
+            "Refused (TCP RST) must mark peer offline on 1st probe"
+        );
+
+        // Probe #2: 2nd consecutive Unreachable timeout flips `lan-hang-online` offline cleanly!
+        lan.probe_paired_peers_now().await;
+        let peers_2 = lan.peers().await.expect("peers 2");
+        assert!(
+            !is_online(&peers_2, "lan-hang-online"),
+            "2nd consecutive timeout must mark peer offline"
+        );
+        assert!(lan.discovered_peers().is_empty());
+
+        hang_task.abort();
+        lan.shutdown().await.expect("shutdown");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

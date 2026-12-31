@@ -384,7 +384,8 @@ impl BridgeState {
             .current_dir(&workdir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
 
         if std::env::var_os("TAILCABLE_VM_DIR").is_none() {
             if let Some(vm_dir) = resolve_bundled_vm_dir(app) {

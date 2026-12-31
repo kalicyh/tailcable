@@ -9,6 +9,7 @@ import {
   inferPeerOs,
 } from "../lib/format";
 import { useTailCable } from "../lib/store";
+import { buildSideTreeBranches, type MeasuredNodeBox } from "../lib/treeGeometry";
 import type {
   DeviceKind,
   SharedSlotInfo,
@@ -61,17 +62,6 @@ interface DragState {
   hoverZone: "left" | "right" | null;
 }
 
-function buildTreeBranchPath(x1: number, y1: number, x2: number, y2: number): string {
-  const dx = x2 - x1;
-  const dy = Math.max(24, y2 - y1);
-  if (Math.abs(dx) < 3) {
-    return `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-  }
-  const trunkY = y1 + Math.min(20, dy * 0.22);
-  const ctrlY = trunkY + (y2 - trunkY) * 0.56;
-  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} L ${x1.toFixed(1)} ${trunkY.toFixed(1)} C ${x1.toFixed(1)} ${ctrlY.toFixed(1)}, ${x2.toFixed(1)} ${ctrlY.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-}
-
 function buildTetherPath(x1: number, y1: number, x2: number, y2: number): string {
   const midX = (x1 + x2) / 2;
   const sag = Math.min(72, Math.abs(x2 - x1) * 0.24 + 28);
@@ -120,6 +110,7 @@ export function SpatialCanvas() {
   const leftTunnelAnchorRef = useRef<HTMLDivElement | null>(null);
   const rightTunnelAnchorRef = useRef<HTMLDivElement | null>(null);
   const nodeAnchorsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const nodeBoxesRef = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [inspected, setInspected] = useState<InspectedNode | null>(null);
@@ -322,6 +313,14 @@ export function SpatialCanvas() {
     [],
   );
 
+  const registerNodeBox = useCallback(
+    (id: string) => (el: HTMLDivElement | null) => {
+      if (el) nodeBoxesRef.current.set(id, el);
+      else nodeBoxesRef.current.delete(id);
+    },
+    [],
+  );
+
   // Compute pixel-accurate SVG curves connecting each Computer hub to its floating Device silhouettes
   const recomputeGeometry = useCallback(() => {
     const stageEl = stageRef.current;
@@ -349,16 +348,39 @@ export function SpatialCanvas() {
       items: SpatialDeviceItem[],
     ) => {
       if (!hub) return;
+      const measuredBoxes: MeasuredNodeBox[] = [];
+      const itemById = new Map<string, SpatialDeviceItem>();
+
       for (const item of items) {
         const anchor = nodeAnchorsRef.current.get(item.id);
         if (!anchor) continue;
-        const r = anchor.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) continue;
-        const nodeX = r.left - stageRect.left + r.width / 2;
-        const nodeY = r.top - stageRect.top;
+        const anchorRect = anchor.getBoundingClientRect();
+        if (anchorRect.width === 0 && anchorRect.height === 0) continue;
+
+        const anchorX = anchorRect.left - stageRect.left + anchorRect.width / 2;
+        const anchorY = anchorRect.top - stageRect.top;
+        const boxRect = nodeBoxesRef.current.get(item.id)?.getBoundingClientRect();
+        const hasBox = Boolean(boxRect && boxRect.width > 0 && boxRect.height > 0);
+
+        measuredBoxes.push({
+          id: item.id,
+          anchorX,
+          anchorY,
+          left: hasBox && boxRect ? boxRect.left - stageRect.left : anchorX - 66,
+          right: hasBox && boxRect ? boxRect.right - stageRect.left : anchorX + 66,
+          top: hasBox && boxRect ? boxRect.top - stageRect.top : anchorY,
+          bottom: hasBox && boxRect ? boxRect.bottom - stageRect.top : anchorY + 124,
+        });
+        itemById.set(item.id, item);
+      }
+
+      const routedPaths = buildSideTreeBranches(hub, measuredBoxes);
+      for (const [id, path] of routedPaths) {
+        const item = itemById.get(id);
+        if (!item) continue;
         nextBranches.push({
           id: item.id,
-          path: buildTreeBranchPath(hub.x, hub.y, nodeX, nodeY),
+          path,
           color: item.branchColor,
           animated: item.animatedBranch,
           reverse: item.origin === "remote_attached",
@@ -625,6 +647,7 @@ export function SpatialCanvas() {
     return (
       <div
         key={item.id}
+        ref={registerNodeBox(item.id)}
         data-testid={`device-node-${item.slotId}`}
         data-origin={item.origin}
         role="button"
@@ -990,7 +1013,7 @@ export function SpatialCanvas() {
           </div>
 
           {/* Floating USB Device Branches beneath Local Host */}
-          <div className="mt-12 flex w-full flex-wrap items-start justify-center gap-x-6 gap-y-6">
+          <div className="mt-12 flex w-full flex-wrap items-start justify-center gap-x-6 gap-y-9">
             {leftNodes.length > 0 ? (
               leftNodes.map(renderDeviceNode)
             ) : (
@@ -1121,7 +1144,7 @@ export function SpatialCanvas() {
                 />
               </div>
 
-              <div className="mt-12 flex w-full flex-wrap items-start justify-center gap-x-6 gap-y-6">
+              <div className="mt-12 flex w-full flex-wrap items-start justify-center gap-x-6 gap-y-9">
                 {!selectedPeer.online ? (
                   <div
                     data-testid="remote-peer-offline-state"
