@@ -21,14 +21,14 @@ use crate::windows_driver::{
     build_usbip_win2_attach_args, build_usbip_win2_detach_args, build_usbip_win2_port_args,
     build_usbipd_bind_args, build_usbipd_state_args, build_usbipd_unbind_args,
     evaluate_usbip_win2_service_check, evaluate_usbipd_win_check, evaluate_winusb_host_check,
-    find_windows_companion_ports, parse_usbip_win2_attach_output, parse_usbip_win2_port_output,
-    parse_usbipd_state_json, UsbipdDeviceState, USBIPD_WIN_DEFAULT_PATHS, USBIP_WIN2_DEFAULT_PATHS,
-    USBIP_WIN2_INSTALL_GUIDE,
+    find_windows_companion_ports_from_devices, parse_usbip_win2_attach_output,
+    parse_usbip_win2_port_output, parse_usbipd_state_json, UsbipdDeviceState,
+    USBIPD_WIN_DEFAULT_PATHS, USBIP_WIN2_DEFAULT_PATHS, USBIP_WIN2_INSTALL_GUIDE,
 };
 use crate::{
     AttachedPortHandle, AttachedPortInfo, ClientVhciAdapter, DoctorCheck, DoctorReport,
-    EnumeratedUsbDevice, HostCaptureAdapter, HotplugEvent, PhysicalSlotId, PortAddress, Result,
-    SysError, TopologyProvider, UsbSpeed, VhciBackendKind,
+    EnumeratedUsbDevice, HostCaptureAdapter, HotplugEvent, PhysicalSlotId, Result, SysError,
+    TopologyProvider, UsbSpeed, VhciBackendKind,
 };
 
 fn find_executable(binary_name: &str, fallback_paths: &[&str]) -> Option<PathBuf> {
@@ -71,17 +71,8 @@ impl TopologyProvider for WindowsTopologyProvider {
     }
 
     fn resolve_physical_slot(&self, device: &EnumeratedUsbDevice) -> PhysicalSlotId {
-        let primary = device.port_address();
-        let peers: Vec<(PortAddress, Vec<String>)> = self
-            .inner
-            .list_devices()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| (d.port_address(), d.windows_location_paths))
-            .collect();
-
-        let companions =
-            find_windows_companion_ports(&primary, &device.windows_location_paths, &peers);
+        let all_devices = self.inner.list_devices().unwrap_or_default();
+        let companions = find_windows_companion_ports_from_devices(device, &all_devices);
         PhysicalSlotId::with_companion_ports(
             device.bus_id.clone(),
             device.port_chain.clone(),

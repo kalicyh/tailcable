@@ -117,17 +117,33 @@ function buildMatrixRows(zh: boolean): MatrixRow[] {
         id: "storage-rw",
         scenario: "U 盘 / 移动硬盘",
         sub: "文件读写",
-        winLinux: { badge: "底层块设备", tone: "native" },
+        winLinux: {
+          badge: "自动文件级快通路（免驱动）",
+          sub: "/ 底层块设备",
+          tone: "fastpath",
+        },
         macHost: { badge: "自动文件级快通路", sub: "免卸载", tone: "fastpath" },
-        macClient: { badge: "自动挂入访达", sub: "~/TailCable/Drives", tone: "fastpath" },
+        macClient: {
+          badge: "自动挂入访达",
+          sub: "~/TailCable/Drives（Win / Mac 通用）",
+          tone: "fastpath",
+        },
       },
       {
         id: "storage-format",
         scenario: "U 盘格式化 / 启动盘",
         sub: "Rufus / dd",
-        winLinux: { badge: "完整支持", tone: "native" },
+        winLinux: {
+          badge: "完整支持",
+          sub: "Linux 原生 / Win 需 usbipd-win",
+          tone: "native",
+        },
         macHost: { badge: "不支持", sub: "SIP 内核独占", tone: "blocked" },
-        macClient: { badge: "内置微虚拟机", sub: "限 Win/Linux 共享", tone: "native" },
+        macClient: {
+          badge: "内置微虚拟机",
+          sub: "限 Linux / usbipd-win 共享",
+          tone: "native",
+        },
       },
       {
         id: "hid",
@@ -169,17 +185,33 @@ function buildMatrixRows(zh: boolean): MatrixRow[] {
       id: "storage-rw",
       scenario: "USB Drives & SSDs",
       sub: "File Read / Write",
-      winLinux: { badge: "Raw Block Device", tone: "native" },
+      winLinux: {
+        badge: "Auto File-Level Fast-Path",
+        sub: "/ Block Device",
+        tone: "fastpath",
+      },
       macHost: { badge: "File-Level Fast-Path", sub: "No unmount", tone: "fastpath" },
-      macClient: { badge: "Auto Finder Mount", sub: "~/TailCable/Drives", tone: "fastpath" },
+      macClient: {
+        badge: "Auto Finder Mount",
+        sub: "~/TailCable/Drives (Win & Mac)",
+        tone: "fastpath",
+      },
     },
     {
       id: "storage-format",
       scenario: "Format / Boot Disk",
       sub: "Rufus / dd",
-      winLinux: { badge: "Full Support", tone: "native" },
+      winLinux: {
+        badge: "Full Support",
+        sub: "Linux native / Win usbipd-win",
+        tone: "native",
+      },
       macHost: { badge: "Unsupported", sub: "SIP kernel lock", tone: "blocked" },
-      macClient: { badge: "Built-in Micro-VM", sub: "Win/Linux host", tone: "native" },
+      macClient: {
+        badge: "Built-in Micro-VM",
+        sub: "Linux / usbipd-win host",
+        tone: "native",
+      },
     },
     {
       id: "hid",
@@ -765,8 +797,8 @@ export function DoctorDrawer() {
               <div className="text-[11.5px] font-semibold text-emerald-300">Mac ↔ Win/Linux</div>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
                 {zh
-                  ? "全协议双向互通；Win/Linux 共享的 U 盘与键鼠可在 Mac 通过微虚拟机完整访问。"
-                  : "Full two-way interop; Win/Linux USB drives & HID work on Mac via built-in Micro-VM."}
+                  ? "全协议双向互通；Windows 与 Mac 共享的 U 盘均免驱动直挂访达，底层刷机与键鼠走内置微虚拟机。"
+                  : "Full two-way interop; Windows & Mac USB drives auto-mount driver-free into Finder, while raw flashing & HID use the built-in Micro-VM."}
               </p>
             </div>
             <div className="rounded-2xl bg-white/[0.035] px-3.5 py-2.5 ring-1 ring-[var(--glass-border)]">

@@ -619,6 +619,19 @@ fn parse_request_path_segments(
         if decoded == ".." || decoded == "." {
             return Err(PathResolveError::Forbidden);
         }
+        #[cfg(windows)]
+        if decoded.contains(':') {
+            // Reject Windows drive-letter prefixes (e.g. `C:`, `C:foo`) and NTFS Alternate
+            // Data Streams (`file.txt:$DATA`) before joining onto `\\?\E:\`.
+            return Err(PathResolveError::Forbidden);
+        }
+        let mut comps = Path::new(&decoded).components();
+        if !matches!(
+            (comps.next(), comps.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) {
+            return Err(PathResolveError::Forbidden);
+        }
         segments.push(decoded);
     }
     Ok(segments)

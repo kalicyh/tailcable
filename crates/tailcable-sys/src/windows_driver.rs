@@ -10,8 +10,8 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AttachedPortInfo, DoctorReport, DoctorRole, DoctorStatus, HubSpeed, PortAddress, Result,
-    SysError, UsbSpeed, VhciPortStatus,
+    AttachedPortInfo, DoctorReport, DoctorRole, DoctorStatus, EnumeratedUsbDevice, HubSpeed,
+    PortAddress, Result, SysError, UsbSpeed, VhciPortStatus,
 };
 
 /// Official `winget` installation command for `usbipd-win` (Host A non-WinUSB helper).
@@ -425,14 +425,192 @@ pub fn parse_windows_location_path(path: &str) -> Option<WindowsUsbLocation> {
     })
 }
 
-/// Resolves Windows companion USB2/USB3 port candidates for a device given other
-/// known devices' `(PortAddress, location_paths)` or xHCI root-hub port offsets.
+/// USB base class code for hubs (`USB_CLASS_HUB`).
+const USB_CLASS_HUB: u8 = 0x09;
+
+/// Returns `true` if `device` is a USB hub (`device_class == 0x09`).
+fn is_usb_hub(device: &EnumeratedUsbDevice) -> bool {
+    device.summary.device_class == USB_CLASS_HUB
+}
+
+/// Returns `true` if another simultaneously connected physical non-hub device
+/// currently occupies `candidate`.
 ///
-/// Matches devices on the same PCI controller (`controller_prefix`) whose
-/// downstream hub suffix (`port_chain[1..]`) is identical and either:
-/// - sit on different `USBROOT` hubs with matching port chain, or
-/// - sit on the same xHCI root hub (`USBROOT(0)`) with a different root port
-///   (e.g. HS port `3` paired with SS port `15` behind the same external dual-speed hub).
+/// A single physical USB receptacle can accept only one plug at a time, so a
+/// port currently occupied by a different leaf device cannot be a USB2/USB3
+/// companion port of `device`.
+fn is_occupied_by_other_leaf(
+    candidate: &PortAddress,
+    device: &EnumeratedUsbDevice,
+    all_devices: &[EnumeratedUsbDevice],
+) -> bool {
+    all_devices.iter().any(|other| {
+        !is_usb_hub(other)
+            && other.device_id != device.device_id
+            && other.port_address() == *candidate
+    })
+}
+
+/// Returns `true` when `hub_a` and `hub_b` represent the paired USB 2.0 and
+/// USB 3.x halves of one physical dual-speed hub on the same xHCI root hub.
+fn are_paired_dual_speed_hubs(hub_a: &EnumeratedUsbDevice, hub_b: &EnumeratedUsbDevice) -> bool {
+    if hub_a.device_id == hub_b.device_id || !is_usb_hub(hub_a) || !is_usb_hub(hub_b) {
+        return false;
+    }
+
+    let vendor_matches = hub_a.summary.vid == hub_b.summary.vid
+        || match (
+            hub_a.summary.manufacturer.as_deref(),
+            hub_b.summary.manufacturer.as_deref(),
+        ) {
+            (Some(ma), Some(mb)) => {
+                let ma = ma.trim();
+                let mb = mb.trim();
+                !ma.is_empty() && ma.eq_ignore_ascii_case(mb)
+            }
+            _ => false,
+        };
+
+    let speed_a = hub_a.summary.speed;
+    let speed_b = hub_b.summary.speed;
+    match (speed_a, speed_b) {
+        (UsbSpeed::Unknown, _) | (_, UsbSpeed::Unknown) => {
+            // If speed is unknown on either hub, require exact vendor match.
+            hub_a.summary.vid == hub_b.summary.vid
+        }
+        (a, b) => vendor_matches && (a.is_super_speed() != b.is_super_speed()),
+    }
+}
+
+/// Resolves Windows companion USB2/USB3 port candidates for `device` using the
+/// full live [`EnumeratedUsbDevice`] snapshot.
+///
+/// Key invariants:
+/// 1. **Never** pairs `device` with a port currently occupied by a different
+///    simultaneously connected non-hub leaf device (`device_class != 9`).
+/// 2. Pairs a downstream port `[hub_a..., suffix...]` with a virtual companion
+///    `[hub_b..., suffix...]` only when `hub_a` and `hub_b` are an actual
+///    paired USB2/USB3 dual-speed hub on the same PCI controller (matching
+///    vendor + opposite USB2/USB3 speed tiers, or matching hub chain across
+///    different `USBROOT`s), and the target companion port is unoccupied.
+/// 3. Keeps cross-`USBROOT` pairing (`a.usb_root != b.usb_root && same
+///    port_chain`) only when the target companion port is not occupied by an
+///    unrelated leaf device.
+pub fn find_windows_companion_ports_from_devices(
+    device: &EnumeratedUsbDevice,
+    all_devices: &[EnumeratedUsbDevice],
+) -> Vec<PortAddress> {
+    let primary = device.port_address();
+    let parsed_primary: Vec<WindowsUsbLocation> = device
+        .windows_location_paths
+        .iter()
+        .filter_map(|p| parse_windows_location_path(p))
+        .collect();
+    if parsed_primary.is_empty() {
+        return Vec::new();
+    }
+
+    let parsed_devices: Vec<(&EnumeratedUsbDevice, Vec<WindowsUsbLocation>)> = all_devices
+        .iter()
+        .map(|d| {
+            let locs = d
+                .windows_location_paths
+                .iter()
+                .filter_map(|p| parse_windows_location_path(p))
+                .collect();
+            (d, locs)
+        })
+        .collect();
+
+    let hubs: Vec<(&EnumeratedUsbDevice, &[WindowsUsbLocation])> = parsed_devices
+        .iter()
+        .filter(|(d, _)| is_usb_hub(d))
+        .map(|(d, locs)| (*d, locs.as_slice()))
+        .collect();
+
+    let mut companions = Vec::new();
+    let mut try_push = |candidate: PortAddress| {
+        if candidate != primary
+            && !companions.contains(&candidate)
+            && !is_occupied_by_other_leaf(&candidate, device, all_devices)
+        {
+            companions.push(candidate);
+        }
+    };
+
+    // 1. Paired dual-speed external/internal hub resolution:
+    //    If `device` sits behind `hub_a` at `a.port_chain[..prefix_len]` and
+    //    `hub_b` is its paired opposite-speed hub half on the same controller,
+    //    map `[hub_a..., suffix...]` -> `[hub_b..., suffix...]`.
+    for a in &parsed_primary {
+        for prefix_len in 1..a.port_chain.len() {
+            let hub_a_chain = &a.port_chain[..prefix_len];
+            let suffix = &a.port_chain[prefix_len..];
+
+            for (hub_a, hub_a_locs) in &hubs {
+                let matches_hub_a = hub_a_locs.iter().any(|loc| {
+                    loc.controller_prefix == a.controller_prefix
+                        && loc.usb_root == a.usb_root
+                        && loc.port_chain == hub_a_chain
+                });
+                if !matches_hub_a {
+                    continue;
+                }
+
+                for (hub_b, hub_b_locs) in &hubs {
+                    if hub_b.device_id == hub_a.device_id {
+                        continue;
+                    }
+                    for loc_b in *hub_b_locs {
+                        if loc_b.controller_prefix != a.controller_prefix {
+                            continue;
+                        }
+                        let is_partner_hub = if loc_b.usb_root == a.usb_root {
+                            loc_b.port_chain.len() == hub_a_chain.len()
+                                && loc_b.port_chain != hub_a_chain
+                                && are_paired_dual_speed_hubs(hub_a, hub_b)
+                        } else {
+                            loc_b.port_chain == hub_a_chain
+                        };
+                        if !is_partner_hub {
+                            continue;
+                        }
+
+                        let mut cand_chain = loc_b.port_chain.clone();
+                        cand_chain.extend_from_slice(suffix);
+                        try_push(PortAddress::new(hub_b.bus_id.clone(), cand_chain));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Cross-USBROOT pairing on the same PCI controller (`a.usb_root != b.usb_root`,
+    //    identical `port_chain`), guarded against any occupied leaf device.
+    for a in &parsed_primary {
+        for (other, other_locs) in &parsed_devices {
+            if other.device_id == device.device_id {
+                continue;
+            }
+            let shares_controller_other_root = other_locs
+                .iter()
+                .any(|b| b.controller_prefix == a.controller_prefix && b.usb_root != a.usb_root);
+            if shares_controller_other_root {
+                try_push(PortAddress::new(other.bus_id.clone(), a.port_chain.clone()));
+            }
+        }
+    }
+
+    companions
+}
+
+/// Resolves Windows companion USB2/USB3 port candidates from raw
+/// `(PortAddress, location_paths)` pairs across distinct `USBROOT`s on the same
+/// PCI controller.
+///
+/// Prefer [`find_windows_companion_ports_from_devices`] when the full
+/// [`EnumeratedUsbDevice`] list is available so dual-speed hub pairing and
+/// simultaneous-occupancy guards are enforced accurately.
 pub fn find_windows_companion_ports(
     primary: &PortAddress,
     primary_location_paths: &[String],
@@ -458,20 +636,9 @@ pub fn find_windows_companion_ports(
 
         let matched = parsed_primary.iter().any(|a| {
             peer_locs.iter().any(|b| {
-                if a.controller_prefix != b.controller_prefix {
-                    return false;
-                }
-                // Case 1: Different USBROOT on same PCI controller with identical port chain.
-                if a.usb_root != b.usb_root && a.port_chain == b.port_chain {
-                    return true;
-                }
-                // Case 2: Dual-speed external hub on same xHCI controller: different root port,
-                // identical non-empty downstream hub port suffix (e.g. `[3, 2]` <-> `[15, 2]`).
-                a.usb_root == b.usb_root
-                    && a.port_chain.len() > 1
-                    && a.port_chain.len() == b.port_chain.len()
-                    && a.port_chain[0] != b.port_chain[0]
-                    && a.port_chain[1..] == b.port_chain[1..]
+                a.controller_prefix == b.controller_prefix
+                    && a.usb_root != b.usb_root
+                    && a.port_chain == b.port_chain
             })
         });
 
@@ -714,6 +881,46 @@ GUID                                  DEVICE
         assert_eq!(rows[1].state, "Not shared");
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sample_win_device(
+        id: &str,
+        bus_id: &str,
+        port_chain: Vec<u8>,
+        location_path: &str,
+        vid: u16,
+        pid: u16,
+        device_class: u8,
+        speed: UsbSpeed,
+    ) -> EnumeratedUsbDevice {
+        EnumeratedUsbDevice {
+            device_id: id.to_string(),
+            bus_id: bus_id.to_string(),
+            port_chain: port_chain.clone(),
+            busnum: None,
+            device_address: 1,
+            busid: crate::format_busid(bus_id, &port_chain),
+            devid: 0x0e33_0001,
+            sysfs_path: None,
+            location_id: None,
+            windows_instance_id: Some(format!("USB\\VID_{vid:04X}&PID_{pid:04X}\\{id}")),
+            windows_location_paths: vec![location_path.to_string()],
+            windows_driver: None,
+            summary: crate::UsbDeviceSummary {
+                vid,
+                pid,
+                manufacturer: None,
+                product: None,
+                serial: None,
+                speed,
+                device_class,
+                device_subclass: 0,
+                device_protocol: 0,
+                interfaces: Vec::new(),
+                inferred_mode: crate::InferredDeviceMode::Unknown,
+            },
+        }
+    }
+
     #[test]
     fn windows_location_path_companion_pairing() {
         let loc =
@@ -722,25 +929,161 @@ GUID                                  DEVICE
         assert_eq!(loc.usb_root, 0);
         assert_eq!(loc.port_chain, vec![3, 2]);
 
-        let primary = PortAddress::new("1", vec![3, 2]);
-        let peer_hub_ss = PortAddress::new("1", vec![15, 2]);
-        let unrelated = PortAddress::new("1", vec![15, 4]);
-
-        let companions = find_windows_companion_ports(
-            &primary,
-            &["PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(3)#USB(2)".to_string()],
-            &[
-                (
-                    peer_hub_ss.clone(),
-                    vec!["PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(15)#USB(2)".to_string()],
-                ),
-                (
-                    unrelated,
-                    vec!["PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(15)#USB(4)".to_string()],
-                ),
-            ],
+        // Paired dual-speed hub: USB2 half on [3] + USB3 half on [15] (same vendor, opposite speed).
+        // Phone sits on USB2 [3, 2]; companion port [15, 2] is UNOCCUPIED -> cleanly resolved!
+        let hub_hs = sample_win_device(
+            "hub-hs",
+            "3635",
+            vec![3],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(3)",
+            0x2109,
+            0x2817,
+            0x09,
+            UsbSpeed::High,
         );
-        assert_eq!(companions, vec![peer_hub_ss]);
+        let hub_ss = sample_win_device(
+            "hub-ss",
+            "3635",
+            vec![15],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(15)",
+            0x2109,
+            0x0817,
+            0x09,
+            UsbSpeed::Super,
+        );
+        let phone = sample_win_device(
+            "phone",
+            "3635",
+            vec![3, 2],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(3)#USB(2)",
+            0x18d1,
+            0x4ee7,
+            0x00,
+            UsbSpeed::High,
+        );
+        let unrelated = sample_win_device(
+            "unrelated",
+            "3635",
+            vec![15, 4],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(15)#USB(4)",
+            0x0781,
+            0x5581,
+            0x00,
+            UsbSpeed::Super,
+        );
+
+        let companions = find_windows_companion_ports_from_devices(
+            &phone,
+            &[hub_hs, hub_ss, phone.clone(), unrelated],
+        );
+        assert_eq!(companions, vec![PortAddress::new("3635", vec![15, 2])]);
+
+        // Cross-USBROOT Case 1: different USBROOT on same controller with identical port_chain.
+        let primary = PortAddress::new("101", vec![2]);
+        let cross_root = PortAddress::new("102", vec![2]);
+        let legacy = find_windows_companion_ports(
+            &primary,
+            &["PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(2)".to_string()],
+            &[(
+                cross_root.clone(),
+                vec!["PCIROOT(0)#PCI(1400)#USBROOT(1)#USB(2)".to_string()],
+            )],
+        );
+        assert_eq!(legacy, vec![cross_root]);
+    }
+
+    #[test]
+    fn windows_simultaneously_connected_leaf_devices_never_hijack_as_companions() {
+        // Exact live regression scenario:
+        // - Hub `3635-13` (USB3) + USB flash drive `3635-13.1`
+        // - Hub `3635-5` (USB2) + A4Tech HID mouse `3635-5.1`
+        // Even when the two hubs share VID & opposite speeds, `3635-5.1` is
+        // physically occupied by the mouse at the exact same time, so
+        // `3635-13.1` MUST NEVER list `3635-5.1` as a companion port!
+        let hub_13 = sample_win_device(
+            "hub-13",
+            "3635",
+            vec![13],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(13)",
+            0x05e3,
+            0x0626,
+            0x09,
+            UsbSpeed::Super,
+        );
+        let usb_disk = sample_win_device(
+            "usb-disk",
+            "3635",
+            vec![13, 1],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(13)#USB(1)",
+            0x0781,
+            0x5581,
+            0x00,
+            UsbSpeed::Super,
+        );
+        let hub_5 = sample_win_device(
+            "hub-5",
+            "3635",
+            vec![5],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(5)",
+            0x05e3,
+            0x0610,
+            0x09,
+            UsbSpeed::High,
+        );
+        let a4tech_mouse = sample_win_device(
+            "a4tech-mouse",
+            "3635",
+            vec![5, 1],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(5)#USB(1)",
+            0x09da,
+            0x2268,
+            0x00,
+            UsbSpeed::Full,
+        );
+
+        let all = [hub_13, usb_disk.clone(), hub_5, a4tech_mouse.clone()];
+
+        let disk_companions = find_windows_companion_ports_from_devices(&usb_disk, &all);
+        assert!(
+            disk_companions.is_empty(),
+            "USB disk on 3635-13.1 must NOT hijack occupied mouse on 3635-5.1; got {disk_companions:?}"
+        );
+
+        let mouse_companions = find_windows_companion_ports_from_devices(&a4tech_mouse, &all);
+        assert!(
+            mouse_companions.is_empty(),
+            "HID mouse on 3635-5.1 must NOT hijack occupied USB disk on 3635-13.1; got {mouse_companions:?}"
+        );
+
+        // Two unrelated hubs of different vendors must also never pair even if target port is empty.
+        let other_hub_a = sample_win_device(
+            "hub-a",
+            "3635",
+            vec![13],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(13)",
+            0x0bda,
+            0x0411,
+            0x09,
+            UsbSpeed::Super,
+        );
+        let other_hub_b = sample_win_device(
+            "hub-b",
+            "3635",
+            vec![5],
+            "PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(5)",
+            0x05e3,
+            0x0610,
+            0x09,
+            UsbSpeed::High,
+        );
+        let disk_only_companions = find_windows_companion_ports_from_devices(
+            &usb_disk,
+            &[other_hub_a, other_hub_b, usb_disk.clone()],
+        );
+        assert!(
+            disk_only_companions.is_empty(),
+            "hubs with different vendors must not pair; got {disk_only_companions:?}"
+        );
     }
 
     #[test]

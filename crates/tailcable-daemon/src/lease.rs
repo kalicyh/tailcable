@@ -761,6 +761,20 @@ impl PortStickyLeaseManager {
                     let Some(slot) = state.slots.get_mut(&slot_id) else {
                         continue;
                     };
+                    // Defense-in-depth: for PortSticky slots, if the exact primary port is
+                    // already occupied by a live device, never allow a different companion-port
+                    // arrival to overwrite it while the primary device is still connected.
+                    if let ShareMode::PortSticky(phys) = &slot.share_mode {
+                        let incoming_is_primary =
+                            device.bus_id == phys.bus_id && device.port_chain == phys.port_chain;
+                        let primary_currently_present =
+                            slot.present_device.as_ref().is_some_and(|cur| {
+                                cur.bus_id == phys.bus_id && cur.port_chain == phys.port_chain
+                            });
+                        if primary_currently_present && !incoming_is_primary {
+                            continue;
+                        }
+                    }
                     slot.present_device = Some(device.clone());
                     slot.preferred_fast_path = preferred_fast_path;
                     slot.storage_volume_name = storage_volume_name.clone();

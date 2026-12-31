@@ -4,7 +4,7 @@
 //! - `tailcable-sys` (`TopologyProvider`, `ClientVhciAdapter`, hotplug watcher)
 //! - Sticky client auto-reattach supervisor across USB2/USB3 re-enumeration.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -20,9 +20,9 @@ use tailcable_proto::{
     InferredDeviceMode, PortAddress, ShareMode, SlotState, UsbDeviceSummary,
 };
 use tailcable_sys::{
-    compute_devid, default_topology_provider, mount_webdav_volume, resolve_usb_storage_volumes,
-    unmount_webdav_volume, AttachedPortHandle, ClientVhciAdapter, EnumeratedUsbDevice,
-    HotplugEvent, StorageExportRoot, TopologyProvider,
+    compute_devid, default_topology_provider, mount_webdav_volume,
+    resolve_usb_storage_volumes_for_device, unmount_webdav_volume, AttachedPortHandle,
+    ClientVhciAdapter, EnumeratedUsbDevice, HotplugEvent, StorageExportRoot, TopologyProvider,
 };
 use tailcable_usbip::{
     bridge_adb_stream_cancellable, open_adb_device_by_busid, AdbBridgeError, AdbUsbTransport,
@@ -179,7 +179,7 @@ pub trait StorageVolumeResolver: Send + Sync {
     async fn resolve_volumes(&self, dev: &EnumeratedUsbDevice) -> Result<StorageExportRoot>;
 }
 
-/// Live OS-native [`StorageVolumeResolver`] backed by `tailcable_sys::resolve_usb_storage_volumes`.
+/// Live OS-native [`StorageVolumeResolver`] backed by `tailcable_sys::resolve_usb_storage_volumes_for_device`.
 #[derive(Debug, Default)]
 pub struct SysStorageVolumeResolver;
 
@@ -193,23 +193,9 @@ impl SysStorageVolumeResolver {
 #[async_trait]
 impl StorageVolumeResolver for SysStorageVolumeResolver {
     async fn resolve_volumes(&self, dev: &EnumeratedUsbDevice) -> Result<StorageExportRoot> {
-        let vid = dev.summary.vid;
-        let pid = dev.summary.pid;
-        let serial = dev.summary.serial.clone();
-        let location_id = dev.location_id;
-        let bus_id = dev.bus_id.clone();
-        let port_chain = dev.port_chain.clone();
-
+        let dev_owned = dev.clone();
         tokio::task::spawn_blocking(move || {
-            resolve_usb_storage_volumes(
-                vid,
-                pid,
-                serial.as_deref(),
-                location_id,
-                &bus_id,
-                &port_chain,
-            )
-            .map_err(DaemonError::from)
+            resolve_usb_storage_volumes_for_device(&dev_owned).map_err(DaemonError::from)
         })
         .await
         .map_err(|err| DaemonError::TaskJoin(err.to_string()))?
@@ -528,7 +514,7 @@ impl HostHotplugBridge {
             backend_factory,
             Arc::new(StdMutex::new(HashMap::new())),
             SysStorageVolumeResolver::new(),
-            cfg!(target_os = "macos"),
+            cfg!(any(target_os = "macos", target_os = "windows")),
         )
     }
 
@@ -600,10 +586,15 @@ impl HostHotplugBridge {
         }
 
         if let Ok(devices) = self.topology.list_devices() {
-            if let Some(dev) = devices
-                .iter()
-                .find(|d| phys.matches_port(&d.bus_id, &d.port_chain) || d.busid == slot_id)
-            {
+            let exact = devices.iter().find(|d| {
+                (d.bus_id == phys.bus_id && d.port_chain == phys.port_chain) || d.busid == slot_id
+            });
+            let matched = exact.or_else(|| {
+                devices
+                    .iter()
+                    .find(|d| phys.matches_port(&d.bus_id, &d.port_chain))
+            });
+            if let Some(dev) = matched {
                 let resolved = self.topology.resolve_physical_slot(dev);
                 for companion in resolved.companion_ports {
                     phys.add_companion_port(companion);
@@ -627,39 +618,39 @@ impl HostHotplugBridge {
         };
 
         let devices = self.topology.list_devices()?;
-        let Some(dev) = devices.into_iter().find(|d| {
-            slot_info
-                .share_mode
-                .matches_device(&d.bus_id, &d.port_chain, &d.summary)
-        }) else {
+        let Some(dev) = find_preferred_device_for_share_mode(&devices, &slot_info.share_mode)
+        else {
             return Ok(None);
         };
 
-        self.capture_and_notify(&dev, false).await?;
-        Ok(Some(enumerated_to_present(&dev)))
+        self.capture_and_notify(dev, false).await?;
+        Ok(Some(enumerated_to_present(dev)))
     }
 
-    /// Scans all currently connected USB devices and captures any that match shared slots.
+    /// Scans all currently connected USB devices and captures any that match shared slots,
+    /// always preferring exact primary-port matches over companion ports.
     pub async fn sync_all_shared_slots(&self) -> Result<usize> {
         let devices = self.topology.list_devices()?;
         let shared_slots = self.leases.list_shared_slots();
+        let mut captured_busids: HashSet<String> = HashSet::new();
         let mut captured = 0usize;
 
-        for dev in devices {
-            let matches_any = shared_slots.iter().any(|s| {
-                s.share_mode
-                    .matches_device(&dev.bus_id, &dev.port_chain, &dev.summary)
-            });
-            if matches_any {
-                match self.capture_and_notify(&dev, false).await {
-                    Ok(()) => captured += 1,
-                    Err(err) => {
-                        warn!(
-                            busid = %dev.busid,
-                            error = %err,
-                            "failed to capture initially connected shared USB device"
-                        );
-                    }
+        for slot in &shared_slots {
+            let Some(dev) = find_preferred_device_for_share_mode(&devices, &slot.share_mode) else {
+                continue;
+            };
+            if !captured_busids.insert(dev.busid.clone()) {
+                continue;
+            }
+            match self.capture_and_notify(dev, false).await {
+                Ok(()) => captured += 1,
+                Err(err) => {
+                    warn!(
+                        slot_id = %slot.slot_id,
+                        busid = %dev.busid,
+                        error = %err,
+                        "failed to capture initially connected shared USB device"
+                    );
                 }
             }
         }
@@ -760,13 +751,14 @@ impl HostHotplugBridge {
         dev: &EnumeratedUsbDevice,
         retry_on_hotplug: bool,
     ) -> Result<StorageExportRoot> {
-        let max_attempts = if retry_on_hotplug && cfg!(target_os = "macos") {
-            // macOS DiskArbitration often mounts `/Volumes/<Name>` 300ms-1500ms after
-            // IOKit USB arrival; retry briefly on live hotplug before falling back.
-            8usize
-        } else {
-            1usize
-        };
+        let max_attempts =
+            if retry_on_hotplug && cfg!(any(target_os = "macos", target_os = "windows")) {
+                // macOS DiskArbitration and Windows USBSTOR/MountMgr often assign `/Volumes/<Name>`
+                // or a drive letter 300ms-1500ms after USB arrival; retry briefly on live hotplug.
+                8usize
+            } else {
+                1usize
+            };
         let mut last_err = None;
         for attempt in 0..max_attempts {
             match self.storage_resolver.resolve_volumes(dev).await {
@@ -807,9 +799,9 @@ impl HostHotplugBridge {
             {
                 Ok(export_root) => {
                     let volume_name = export_root.display_name().to_string();
-                    // Best-effort raw USB backend registration; on macOS Mass Storage devices
-                    // SIP/IOUSBMassStorageDriver may prevent raw `nusb` open, which MUST NOT
-                    // block File-Level Storage Fast-Path sharing!
+                    // Best-effort raw USB backend registration; on macOS (SIP/IOUSBMassStorageDriver)
+                    // and Windows (USBSTOR), raw `nusb` open may fail — which MUST NOT block
+                    // File-Level Storage Fast-Path sharing!
                     match self.backend_factory.open_device(dev).await {
                         Ok(backend) => {
                             self.registry
@@ -820,7 +812,7 @@ impl HostHotplugBridge {
                                 busid = %dev.busid,
                                 volume = %volume_name,
                                 error = %err,
-                                "raw USB open skipped for macOS Mass Storage; serving via File-Level Storage Fast-Path"
+                                "raw USB open skipped for host Mass Storage; serving via File-Level Storage Fast-Path"
                             );
                         }
                     }
@@ -878,6 +870,29 @@ impl HostHotplugBridge {
         );
         Ok(())
     }
+}
+
+/// Selects the best matching device for `share_mode`.
+///
+/// For [`ShareMode::PortSticky`], an exact primary-port match always takes precedence
+/// over companion ports so a simultaneously connected device on a companion port can
+/// never hijack the user's selected physical port; companion ports are only used as a
+/// fallback when the primary port is vacant (e.g. phone mode-switch re-enumeration).
+fn find_preferred_device_for_share_mode<'a>(
+    devices: &'a [EnumeratedUsbDevice],
+    share_mode: &ShareMode,
+) -> Option<&'a EnumeratedUsbDevice> {
+    if let ShareMode::PortSticky(phys) = share_mode {
+        if let Some(primary) = devices
+            .iter()
+            .find(|d| d.bus_id == phys.bus_id && d.port_chain == phys.port_chain)
+        {
+            return Some(primary);
+        }
+    }
+    devices
+        .iter()
+        .find(|d| share_mode.matches_device(&d.bus_id, &d.port_chain, &d.summary))
 }
 
 /// Lifecycle events emitted by [`StickyAttachSupervisor`] to an optional [`ClientAttachHook`].
@@ -1069,7 +1084,11 @@ impl AdbFastPathBridgeHandle {
                     {
                         Ok(g)
                     }
-                    _ => client.request_fast_path(&slot_id, FastPathKind::Adb).await,
+                    _ => tokio::select! {
+                        biased;
+                        _ = task_shutdown.cancelled() => break,
+                        res = client.request_fast_path(&slot_id, FastPathKind::Adb) => res,
+                    },
                 };
 
                 let grant = match grant {
@@ -1084,7 +1103,11 @@ impl AdbFastPathBridgeHandle {
                     }
                 };
 
-                let mut mesh_stream = match transport.dial(&peer_addr, grant.data_port).await {
+                let mut mesh_stream = match tokio::select! {
+                    biased;
+                    _ = task_shutdown.cancelled() => break,
+                    res = transport.dial(&peer_addr, grant.data_port) => res,
+                } {
                     Ok(s) => s,
                     Err(err) => {
                         warn!(
@@ -1102,7 +1125,12 @@ impl AdbFastPathBridgeHandle {
                     busid.clone(),
                     FastPathKind::Adb,
                 );
-                if let Err(err) = write_data_handshake(&mut mesh_stream, &hs).await {
+                let hs_res = tokio::select! {
+                    biased;
+                    _ = task_shutdown.cancelled() => break,
+                    res = write_data_handshake(&mut mesh_stream, &hs) => res,
+                };
+                if let Err(err) = hs_res {
                     warn!(
                         busid = %busid,
                         error = %err,
@@ -1333,11 +1361,11 @@ impl StorageFastPathBridgeHandle {
                         {
                             Ok(g)
                         }
-                        _ => {
-                            conn_client
-                                .request_fast_path(&conn_slot, FastPathKind::Storage)
-                                .await
-                        }
+                        _ => tokio::select! {
+                            biased;
+                            _ = conn_cancel.cancelled() => return,
+                            res = conn_client.request_fast_path(&conn_slot, FastPathKind::Storage) => res,
+                        },
                     };
 
                     let grant = match grant {
@@ -1352,10 +1380,11 @@ impl StorageFastPathBridgeHandle {
                         }
                     };
 
-                    let mut mesh_stream = match conn_transport
-                        .dial(&conn_peer, grant.data_port)
-                        .await
-                    {
+                    let mut mesh_stream = match tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => return,
+                        res = conn_transport.dial(&conn_peer, grant.data_port) => res,
+                    } {
                         Ok(s) => s,
                         Err(err) => {
                             warn!(
@@ -1373,7 +1402,12 @@ impl StorageFastPathBridgeHandle {
                         conn_busid.clone(),
                         FastPathKind::Storage,
                     );
-                    if let Err(err) = write_data_handshake(&mut mesh_stream, &hs).await {
+                    let hs_res = tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => return,
+                        res = write_data_handshake(&mut mesh_stream, &hs) => res,
+                    };
+                    if let Err(err) = hs_res {
                         warn!(
                             busid = %conn_busid,
                             error = %err,
@@ -1519,6 +1553,12 @@ impl StickyAttachHandle {
         self.snapshot.read().await.clone()
     }
 
+    /// Returns `true` once the background sticky supervisor task has exited
+    /// (e.g. after `SlotRevoked`, heartbeat failure/timeout, or Control Plane disconnect).
+    pub fn is_finished(&self) -> bool {
+        self.task.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// Gracefully detaches VHCI, stops the loopback bridge, releases the remote lease,
     /// and awaits supervisor task completion.
     pub async fn shutdown(mut self) {
@@ -1660,7 +1700,14 @@ impl StickyAttachSupervisor {
                     )
                 }
                 Err(err) => {
-                    let _ = client.release_lease(&lease_id).await;
+                    if !client.is_closed() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            client.release_lease(&lease_id),
+                        )
+                        .await;
+                    }
+                    client.close();
                     return Err(err);
                 }
             }
@@ -1687,6 +1734,9 @@ impl StickyAttachSupervisor {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let task_snapshot = Arc::clone(&snapshot);
+        // Subscribe BEFORE spawning so `closed_signal` is active immediately even if Host A
+        // disconnects right after `Attach` returns.
+        let mut control_closed = client.closed_signal();
 
         let task = tokio::spawn(async move {
             let mut heartbeat_tick = tokio::time::interval(Duration::from_millis(heartbeat_ms));
@@ -1698,6 +1748,16 @@ impl StickyAttachSupervisor {
             let mut had_attached = active_transport.is_some();
 
             loop {
+                if *control_closed.borrow() {
+                    drain_buffered_revoked(&mut event_rx, &lease_id, &hook).await;
+                    lease_still_active = false;
+                    debug!(
+                        lease_id = %lease_id,
+                        "remote Control Plane closed; detaching sticky attachment"
+                    );
+                    break;
+                }
+
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => {
@@ -1706,9 +1766,23 @@ impl StickyAttachSupervisor {
                         }
                     }
                     _ = heartbeat_tick.tick() => {
-                        if let Err(err) = client.heartbeat(&lease_id).await {
-                            warn!(lease_id = %lease_id, error = %err, "sticky lease heartbeat failed");
-                            break;
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            client.heartbeat(&lease_id),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => {
+                                lease_still_active = false;
+                                warn!(lease_id = %lease_id, error = %err, "sticky lease heartbeat failed");
+                                break;
+                            }
+                            Err(_) => {
+                                lease_still_active = false;
+                                warn!(lease_id = %lease_id, "sticky lease heartbeat timed out after 5s");
+                                break;
+                            }
                         }
                     }
                     ev = event_rx.recv() => {
@@ -1865,16 +1939,39 @@ impl StickyAttachSupervisor {
                                 debug!(skipped, "sticky supervisor skipped lagged events");
                             }
                             Err(broadcast::error::RecvError::Closed) => {
+                                lease_still_active = false;
                                 break;
                             }
+                        }
+                    }
+                    changed = control_closed.changed() => {
+                        if changed.is_err() || *control_closed.borrow() {
+                            drain_buffered_revoked(&mut event_rx, &lease_id, &hook).await;
+                            lease_still_active = false;
+                            debug!(
+                                lease_id = %lease_id,
+                                "remote Control Plane disconnected; detaching sticky attachment"
+                            );
+                            break;
                         }
                     }
                 }
             }
 
             detach_active_transport(&vhci, &mut active_transport).await;
-            if lease_still_active {
-                let _ = client.release_lease(&lease_id).await;
+            {
+                let mut guard = task_snapshot.write().await;
+                guard.state = SlotState::Available;
+                guard.local_bridge_addr = None;
+                guard.fast_path = None;
+                guard.mount_path = None;
+                guard.volume_name = None;
+                guard.webdav_url = None;
+            }
+            if lease_still_active && !client.is_closed() {
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(2), client.release_lease(&lease_id))
+                        .await;
             }
             client.close();
         });
@@ -1885,6 +1982,33 @@ impl StickyAttachSupervisor {
             shutdown_tx,
             task: Some(task),
         })
+    }
+}
+
+async fn drain_buffered_revoked(
+    event_rx: &mut broadcast::Receiver<HostPushEvent>,
+    lease_id: &str,
+    hook: &Option<Arc<dyn ClientAttachHook>>,
+) {
+    loop {
+        match event_rx.try_recv() {
+            Ok(HostPushEvent::SlotRevoked {
+                lease_id: ev_lease,
+                slot_id,
+                reason,
+            }) if ev_lease == lease_id => {
+                if let Some(h) = hook {
+                    h.on_event(StickyAttachEvent::Revoked { slot_id, reason })
+                        .await;
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed) => {
+                break
+            }
+        }
     }
 }
 

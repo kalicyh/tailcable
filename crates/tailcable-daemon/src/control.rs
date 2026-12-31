@@ -373,6 +373,7 @@ pub struct ControlClient {
     pending: PendingMap,
     event_tx: broadcast::Sender<HostPushEvent>,
     events: tokio::sync::Mutex<Option<broadcast::Receiver<HostPushEvent>>>,
+    closed_tx: watch::Sender<bool>,
     io_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -389,18 +390,29 @@ impl ControlClient {
 
         let (tx, mut outbound_rx) = mpsc::channel::<ControlFrame>(64);
         let (event_tx, event_rx) = broadcast::channel::<HostPushEvent>(256);
+        let (closed_tx, _closed_rx) = watch::channel(false);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
 
+        let write_closed_tx = closed_tx.clone();
+        let write_pending = Arc::clone(&pending);
         let write_task = tokio::spawn(async move {
             while let Some(frame) = outbound_rx.recv().await {
                 if sink.send(frame).await.is_err() {
                     break;
                 }
             }
+            // Exact lock-linearized order with `ControlClient::call`: mark closed FIRST,
+            // then clear `pending` under the mutex so no RPC can be inserted after clear.
+            write_closed_tx.send_replace(true);
+            write_pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
         });
 
         let read_pending = Arc::clone(&pending);
         let read_event_tx = event_tx.clone();
+        let read_closed_tx = closed_tx.clone();
         let read_task = tokio::spawn(async move {
             while let Some(frame_res) = rx.next().await {
                 match frame_res {
@@ -435,11 +447,14 @@ impl ControlClient {
                 }
             }
 
-            // Wake any in-flight RPC waiters cleanly on disconnect.
-            let mut map = read_pending
+            // Exact lock-linearized order with `ControlClient::call`: mark closed FIRST
+            // (using `send_replace` so the flag updates even when `receiver_count() == 0`),
+            // then wake all in-flight RPC waiters by clearing `pending`.
+            read_closed_tx.send_replace(true);
+            read_pending
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.clear();
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
         });
 
         Ok(Self {
@@ -448,6 +463,7 @@ impl ControlClient {
             pending,
             event_tx,
             events: tokio::sync::Mutex::new(Some(event_rx)),
+            closed_tx,
             io_tasks: Mutex::new(vec![write_task, read_task]),
         })
     }
@@ -460,6 +476,9 @@ impl ControlClient {
                 .pending
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.is_closed() {
+                return Err(DaemonError::ControlClosed);
+            }
             map.insert(request_id, resp_tx);
         }
 
@@ -610,8 +629,20 @@ impl ControlClient {
         self.events.lock().await.take()
     }
 
+    /// Returns a watch receiver that transitions to `true` as soon as the underlying
+    /// Control Plane stream closes, fails, or is explicitly closed.
+    pub fn closed_signal(&self) -> watch::Receiver<bool> {
+        self.closed_tx.subscribe()
+    }
+
+    /// Returns `true` once the underlying Control Plane connection has closed.
+    pub fn is_closed(&self) -> bool {
+        *self.closed_tx.borrow()
+    }
+
     /// Closes the Control Plane connection, aborts background I/O tasks, and wakes any in-flight RPC waiters.
     pub fn close(&self) {
+        self.closed_tx.send_replace(true);
         let mut tasks = self
             .io_tasks
             .lock()

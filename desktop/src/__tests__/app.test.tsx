@@ -643,7 +643,12 @@ describe("TailCable Spatial Desktop UI", () => {
     expect(screen.getByTestId("matrix-row-adb")).toHaveTextContent("零虚拟机直通");
     expect(screen.getByTestId("matrix-row-flashing")).toHaveTextContent("内置微虚拟机");
     expect(screen.getByTestId("matrix-row-boards")).toHaveTextContent("原生 PTY");
-    expect(screen.getByTestId("matrix-row-storage-rw")).toHaveTextContent("自动文件级快通路");
+    expect(screen.getByTestId("matrix-row-storage-rw")).toHaveTextContent(
+      "自动文件级快通路（免驱动）",
+    );
+    expect(screen.getByTestId("matrix-row-storage-format")).toHaveTextContent(
+      "Linux 原生 / Win 需 usbipd-win",
+    );
     expect(screen.getByTestId("matrix-row-storage-format")).toHaveTextContent("SIP 内核独占");
     expect(screen.getByTestId("matrix-row-hid")).toHaveTextContent("SIP 内核独占");
     expect(screen.getByTestId("support-matrix-interop")).toHaveTextContent("Mac ↔ Win/Linux");

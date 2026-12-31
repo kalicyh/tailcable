@@ -605,12 +605,12 @@ export function localizeDoctorCheck(
         ? {
             title: "串口 / ADB / U 盘原生快通路（零虚拟机）",
             summary:
-              "已就绪：可在本机免虚拟机直接使用远端 UART 串口 PTY、ADB 调试（自动注册 adb devices）与 macOS U 盘文件级直挂。",
+              "已就绪：可在本机免虚拟机直接使用远端 UART 串口 PTY、ADB 调试（自动注册 adb devices）与 Windows / macOS 共享的 U 盘文件级直挂。",
           }
         : {
             title: "Native UART, ADB & Storage Fast-Path (Zero-VM)",
             summary:
-              "Ready: attach remote UART serial PTYs, native ADB (auto-registered in adb devices), and macOS USB storage file-level mounts with zero VM.",
+              "Ready: attach remote UART serial PTYs, native ADB (auto-registered in adb devices), and Windows/macOS USB storage file-level mounts with zero VM.",
           };
 
     case "macos.client.microvm_runtime":

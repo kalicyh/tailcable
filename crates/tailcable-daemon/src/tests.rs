@@ -3164,3 +3164,891 @@ async fn storage_fastpath_e2e_macos_host_webdav_crud_range_and_detach() {
     host_services.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sync_slot_device_prefers_exact_primary_port_over_simultaneous_companion_and_falls_back_when_absent(
+) {
+    use std::collections::HashMap;
+    use tailcable_sys::{EnumeratedUsbDevice, HotplugEvent, TopologyProvider};
+    use tailcable_usbip::mock::MockFlashDeviceBackend;
+    use tailcable_usbip::{DeviceRegistry, UsbDeviceBackend};
+
+    use crate::runtime::{HostDeviceBackendFactory, HostHotplugBridge, StorageVolumeResolver};
+
+    struct MutableTopology {
+        devices: std::sync::Mutex<Vec<EnumeratedUsbDevice>>,
+    }
+    impl TopologyProvider for MutableTopology {
+        fn list_devices(&self) -> tailcable_sys::Result<Vec<EnumeratedUsbDevice>> {
+            Ok(self.devices.lock().expect("lock").clone())
+        }
+        fn resolve_physical_slot(&self, dev: &EnumeratedUsbDevice) -> PhysicalSlotId {
+            PhysicalSlotId::new(dev.bus_id.clone(), dev.port_chain.clone())
+        }
+        fn watch_hotplug(
+            &self,
+        ) -> tailcable_sys::Result<tokio::sync::mpsc::Receiver<HotplugEvent>> {
+            let (_tx, rx) = tokio::sync::mpsc::channel(4);
+            Ok(rx)
+        }
+    }
+
+    struct RecordingBackendFactory {
+        opened: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl HostDeviceBackendFactory for RecordingBackendFactory {
+        async fn open_device(
+            &self,
+            dev: &EnumeratedUsbDevice,
+        ) -> Result<Arc<dyn UsbDeviceBackend>> {
+            self.opened.lock().expect("lock").push(dev.busid.clone());
+            Ok(MockFlashDeviceBackend::new_adb() as Arc<dyn UsbDeviceBackend>)
+        }
+    }
+
+    struct UnusedResolver;
+    #[async_trait]
+    impl StorageVolumeResolver for UnusedResolver {
+        async fn resolve_volumes(
+            &self,
+            _dev: &EnumeratedUsbDevice,
+        ) -> Result<tailcable_sys::StorageExportRoot> {
+            Err(DaemonError::UsbIp("not used".into()))
+        }
+    }
+
+    let companion_mouse = EnumeratedUsbDevice {
+        device_id: "dev-mouse".into(),
+        bus_id: "3635".into(),
+        port_chain: vec![5, 1],
+        busnum: None,
+        device_address: 7,
+        busid: "3635-5.1".into(),
+        devid: crate::runtime::devid_from_busid("3635-5.1"),
+        sysfs_path: None,
+        location_id: None,
+        windows_instance_id: Some("USB\\VID_09DA&PID_F613\\MOUSE".into()),
+        windows_location_paths: Vec::new(),
+        windows_driver: Some("HidUsb".into()),
+        summary: UsbDeviceSummary {
+            vid: 0x09da,
+            pid: 0xf613,
+            manufacturer: Some("A4Tech".into()),
+            product: Some("USB Mouse".into()),
+            serial: None,
+            speed: UsbSpeed::Full,
+            device_class: 0,
+            device_subclass: 0,
+            device_protocol: 0,
+            interfaces: vec![UsbInterfaceSummary {
+                interface_number: 0,
+                class: 0x03,
+                subclass: 0x01,
+                protocol: 0x02,
+                interface_name: Some("HID".into()),
+            }],
+            inferred_mode: InferredDeviceMode::Unknown,
+        },
+    };
+
+    let primary_phone = EnumeratedUsbDevice {
+        device_id: "dev-primary".into(),
+        bus_id: "3635".into(),
+        port_chain: vec![13, 1],
+        busnum: None,
+        device_address: 9,
+        busid: "3635-13.1".into(),
+        devid: crate::runtime::devid_from_busid("3635-13.1"),
+        sysfs_path: None,
+        location_id: None,
+        windows_instance_id: Some("USB\\VID_18D1&PID_4EE7\\PHONE".into()),
+        windows_location_paths: Vec::new(),
+        windows_driver: Some("WinUSB".into()),
+        summary: sample_adb_device(),
+    };
+
+    // Place companion port BEFORE primary port in enumeration order to reproduce hijack ordering.
+    let topology = Arc::new(MutableTopology {
+        devices: std::sync::Mutex::new(vec![companion_mouse.clone(), primary_phone.clone()]),
+    });
+    let leases = Arc::new(PortStickyLeaseManager::new(LeaseManagerConfig::default()));
+    let registry = Arc::new(DeviceRegistry::new());
+    let factory = Arc::new(RecordingBackendFactory {
+        opened: std::sync::Mutex::new(Vec::new()),
+    });
+
+    let bridge = HostHotplugBridge::with_storage_fastpath(
+        Arc::clone(&topology) as _,
+        Arc::clone(&leases),
+        Arc::clone(&registry),
+        Arc::clone(&factory) as _,
+        Arc::new(std::sync::Mutex::new(HashMap::new())),
+        Arc::new(UnusedResolver),
+        false,
+    );
+
+    leases.share_slot(
+        "3635-13.1",
+        ShareMode::PortSticky(PhysicalSlotId::with_companion_ports(
+            "3635",
+            vec![13, 1],
+            vec![PortAddress::new("3635", vec![5, 1])],
+        )),
+        AccessPolicy::allow_all_tailnet(),
+        None,
+    );
+
+    // 1. sync_slot_device MUST pick exact primary port `3635-13.1`, NOT earlier companion `3635-5.1`.
+    let synced = bridge
+        .sync_slot_device("3635-13.1")
+        .await
+        .expect("sync_slot_device")
+        .expect("present device");
+    assert_eq!(synced.busid, "3635-13.1");
+    assert_eq!(synced.summary.vid, 0x18d1);
+    assert!(registry.get("3635-13.1").is_some());
+    assert!(registry.get("3635-5.1").is_none());
+
+    // 2. sync_all_shared_slots MUST also capture only the primary port (never the occupied companion).
+    factory.opened.lock().expect("lock").clear();
+    let count = bridge
+        .sync_all_shared_slots()
+        .await
+        .expect("sync_all_shared_slots");
+    assert_eq!(count, 1);
+    assert_eq!(
+        factory.opened.lock().expect("lock").as_slice(),
+        &["3635-13.1"]
+    );
+
+    // 3. Defense-in-depth: while primary `3635-13.1` is present, a companion arrival MUST NOT overwrite it.
+    let notes = leases.on_device_arrived(crate::runtime::enumerated_to_present(&companion_mouse));
+    assert!(notes.is_empty());
+    let slot_now = leases
+        .list_shared_slots()
+        .into_iter()
+        .find(|s| s.slot_id == "3635-13.1")
+        .expect("slot");
+    assert_eq!(slot_now.current_device.expect("device").vid, 0x18d1);
+
+    // 4. When primary port `3635-13.1` departs (e.g. phone re-enumerates onto USB2 companion `3635-5.1`),
+    // sync_slot_device cleanly falls back to companion `3635-5.1`.
+    leases.on_device_departed("3635", &[13, 1], "mode switch");
+    *topology.devices.lock().expect("lock") = vec![companion_mouse];
+    let fallback = bridge
+        .sync_slot_device("3635-13.1")
+        .await
+        .expect("sync fallback")
+        .expect("companion present");
+    assert_eq!(fallback.busid, "3635-5.1");
+    assert_eq!(fallback.summary.vid, 0x09da);
+}
+
+#[tokio::test]
+async fn windows_usbstor_storage_fastpath_fallback_when_raw_open_fails_serves_webdav() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tailcable_sys::{
+        AttachedPortHandle, AttachedPortInfo, ClientVhciAdapter, EnumeratedUsbDevice, HotplugEvent,
+        StorageExportRoot, TopologyProvider, VhciBackendKind,
+    };
+    use tailcable_usbip::{DeviceRegistry, UsbDeviceBackend};
+
+    use crate::runtime::{HostDeviceBackendFactory, StorageVolumeResolver, UsbIpDataHandler};
+
+    struct WinTopology {
+        devices: std::sync::Mutex<Vec<EnumeratedUsbDevice>>,
+        hotplug_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<HotplugEvent>>>,
+    }
+    impl TopologyProvider for WinTopology {
+        fn list_devices(&self) -> tailcable_sys::Result<Vec<EnumeratedUsbDevice>> {
+            Ok(self.devices.lock().expect("lock").clone())
+        }
+        fn resolve_physical_slot(&self, dev: &EnumeratedUsbDevice) -> PhysicalSlotId {
+            PhysicalSlotId::new(dev.bus_id.clone(), dev.port_chain.clone())
+        }
+        fn watch_hotplug(
+            &self,
+        ) -> tailcable_sys::Result<tokio::sync::mpsc::Receiver<HotplugEvent>> {
+            self.hotplug_rx
+                .lock()
+                .expect("lock")
+                .take()
+                .ok_or_else(|| tailcable_sys::SysError::Usb("already taken".into()))
+        }
+    }
+
+    // Simulates Windows USBSTOR blocking raw `nusb::open` (without Zadig/usbipd-win).
+    struct WindowsUsbStorFailingFactory;
+    #[async_trait]
+    impl HostDeviceBackendFactory for WindowsUsbStorFailingFactory {
+        async fn open_device(
+            &self,
+            _dev: &EnumeratedUsbDevice,
+        ) -> Result<Arc<dyn UsbDeviceBackend>> {
+            Err(DaemonError::UsbIp(
+                "Windows USBSTOR driver owns this Mass Storage device (WinUSB not bound)".into(),
+            ))
+        }
+    }
+
+    struct CapturingWindowsVolumeResolver {
+        volume_dir: std::path::PathBuf,
+        seen_instance_ids: std::sync::Mutex<Vec<Option<String>>>,
+    }
+    #[async_trait]
+    impl StorageVolumeResolver for CapturingWindowsVolumeResolver {
+        async fn resolve_volumes(&self, dev: &EnumeratedUsbDevice) -> Result<StorageExportRoot> {
+            self.seen_instance_ids
+                .lock()
+                .expect("lock")
+                .push(dev.windows_instance_id.clone());
+            Ok(StorageExportRoot::SingleVolume {
+                name: "Ventoy".into(),
+                path: self.volume_dir.clone(),
+            })
+        }
+    }
+
+    struct NeverVhci(AtomicUsize);
+    #[async_trait]
+    impl ClientVhciAdapter for NeverVhci {
+        async fn attach(
+            &self,
+            local_addr: SocketAddr,
+            busid: &str,
+            devid: u32,
+            speed: UsbSpeed,
+        ) -> tailcable_sys::Result<AttachedPortHandle> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(AttachedPortHandle {
+                rhport: 0,
+                busid: busid.to_string(),
+                devid,
+                speed,
+                backend: VhciBackendKind::LinuxVhciHcd,
+                local_addr,
+            })
+        }
+        async fn detach(&self, _handle: &AttachedPortHandle) -> tailcable_sys::Result<()> {
+            Ok(())
+        }
+        async fn list_attached(&self) -> tailcable_sys::Result<Vec<AttachedPortInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn raw_http(addr: SocketAddr, req: &[u8]) -> (u16, Vec<u8>) {
+        let mut s = TcpStream::connect(addr).await.expect("connect");
+        s.write_all(req).await.expect("write");
+        s.flush().await.expect("flush");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp))
+                .await
+                .expect("read timeout")
+                .expect("read");
+            assert!(n > 0);
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]);
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let clen: usize = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let mut body = buf[head_end..].to_vec();
+        while body.len() < clen {
+            let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut tmp))
+                .await
+                .expect("body timeout")
+                .expect("body read");
+            assert!(n > 0);
+            body.extend_from_slice(&tmp[..n]);
+        }
+        body.truncate(clen);
+        (status, body)
+    }
+
+    let dir = temp_test_dir("win-usbstor-fastpath");
+    let vol_dir = dir.join("drive_e");
+    std::fs::create_dir_all(&vol_dir).expect("mkdir drive_e");
+    std::fs::write(vol_dir.join("iso-list.txt"), b"windows-drive-ok").expect("seed");
+
+    let hub = MockMeshHub::new();
+    let host_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("win-host"));
+    let client_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("mac-client"));
+
+    let host_cfg = TailCableConfig {
+        hostname: "win-desktop".into(),
+        state_dir: dir.join("host"),
+        ..TailCableConfig::default()
+    };
+    let client_cfg = TailCableConfig {
+        hostname: "macbook".into(),
+        state_dir: dir.join("client"),
+        ..TailCableConfig::default()
+    };
+    host_t
+        .start(host_cfg.to_mesh_config())
+        .await
+        .expect("start host");
+    client_t
+        .start(client_cfg.to_mesh_config())
+        .await
+        .expect("start client");
+
+    let host_daemon = TailCableDaemon::new(host_cfg, host_t).expect("host daemon");
+    let client_daemon = TailCableDaemon::new(client_cfg, client_t).expect("client daemon");
+
+    let win_instance = "USB\\VID_0781&PID_5581\\4C53000123456789".to_string();
+    let win_usb_disk = EnumeratedUsbDevice {
+        device_id: "win-disk-1".into(),
+        bus_id: "3635".into(),
+        port_chain: vec![13, 1],
+        busnum: None,
+        device_address: 5,
+        busid: "3635-13.1".into(),
+        devid: crate::runtime::devid_from_busid("3635-13.1"),
+        sysfs_path: None,
+        location_id: None,
+        windows_instance_id: Some(win_instance.clone()),
+        windows_location_paths: vec!["PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(13)#USB(1)".into()],
+        windows_driver: Some("USBSTOR".into()),
+        summary: UsbDeviceSummary {
+            vid: 0x0781,
+            pid: 0x5581,
+            manufacturer: Some("SanDisk".into()),
+            product: Some("Ventoy USB".into()),
+            serial: Some("4C53000123456789".into()),
+            speed: UsbSpeed::Super,
+            device_class: 0,
+            device_subclass: 0,
+            device_protocol: 0,
+            interfaces: vec![UsbInterfaceSummary {
+                interface_number: 0,
+                class: 0x08,
+                subclass: 0x06,
+                protocol: 0x50,
+                interface_name: Some("Mass Storage".into()),
+            }],
+            inferred_mode: InferredDeviceMode::MassStorage,
+        },
+    };
+
+    let (_tx, rx) = tokio::sync::mpsc::channel(4);
+    let topology = Arc::new(WinTopology {
+        devices: std::sync::Mutex::new(vec![win_usb_disk]),
+        hotplug_rx: std::sync::Mutex::new(Some(rx)),
+    });
+    let registry = Arc::new(DeviceRegistry::new());
+    let resolver = Arc::new(CapturingWindowsVolumeResolver {
+        volume_dir: vol_dir.clone(),
+        seen_instance_ids: std::sync::Mutex::new(Vec::new()),
+    });
+    let vhci = Arc::new(NeverVhci(AtomicUsize::new(0)));
+
+    host_daemon.set_storage_volume_resolver(Some(Arc::clone(&resolver) as _), Some(true));
+    host_daemon.set_host_runtime(
+        topology,
+        Arc::clone(&registry),
+        Arc::new(WindowsUsbStorFailingFactory),
+    );
+    client_daemon.set_vhci_adapter(Some(Arc::clone(&vhci) as _));
+    client_daemon.set_auto_mount_storage(false);
+
+    let host_services = host_daemon
+        .start_live_services(IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))
+        .await
+        .expect("start host");
+    let client_services = client_daemon
+        .start_services(
+            UsbIpDataHandler::new(Arc::new(DeviceRegistry::new())),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start client");
+
+    let shared = match IpcClient::call(
+        host_services.ipc.endpoint(),
+        IpcRequest::Share {
+            slot_id: "3635-13.1".into(),
+            share_mode: ShareMode::PortSticky(PhysicalSlotId::new("3635", vec![13, 1])),
+            policy: AccessPolicy::for_peers(["macbook"]),
+        },
+    )
+    .await
+    .expect("share")
+    {
+        IpcResponse::Shared { slot } => *slot,
+        other => panic!("expected Shared, got {other:?}"),
+    };
+    assert_eq!(shared.preferred_fast_path, Some(FastPathKind::Storage));
+    assert_eq!(shared.storage_volume_name.as_deref(), Some("Ventoy"));
+
+    let attachment = match IpcClient::call(
+        client_services.ipc.endpoint(),
+        IpcRequest::Attach {
+            peer_addr: "win-desktop".into(),
+            slot_id: "3635-13.1".into(),
+            sticky: true,
+            control_port: None,
+        },
+    )
+    .await
+    .expect("attach")
+    {
+        IpcResponse::Attached { attachment } => *attachment,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    assert_eq!(attachment.fast_path, Some(FastPathKind::Storage));
+    assert_eq!(attachment.volume_name.as_deref(), Some("Ventoy"));
+    assert_eq!(vhci.0.load(Ordering::SeqCst), 0);
+    let addr = attachment.local_bridge_addr.expect("bridge addr");
+
+    // Verify full read + write + delete over WebDAV and that `windows_instance_id` reached the resolver.
+    let (st_get, body_get) = raw_http(
+        addr,
+        b"GET /iso-list.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_get, 200);
+    assert_eq!(body_get, b"windows-drive-ok");
+
+    let (st_put, _) = raw_http(
+        addr,
+        b"PUT /from-mac.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\nConnection: close\r\n\r\nmac-write",
+    )
+    .await;
+    assert_eq!(st_put, 201);
+    assert_eq!(
+        std::fs::read(vol_dir.join("from-mac.txt")).expect("read written"),
+        b"mac-write"
+    );
+
+    let (st_del, _) = raw_http(
+        addr,
+        b"DELETE /from-mac.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(st_del, 204);
+    assert!(!vol_dir.join("from-mac.txt").exists());
+
+    let seen = resolver.seen_instance_ids.lock().expect("lock").clone();
+    assert!(
+        seen.len() >= 2,
+        "expected host capture + webdav session resolution"
+    );
+    assert!(seen
+        .iter()
+        .all(|id| id.as_deref() == Some(win_instance.as_str())));
+
+    client_services.shutdown().await;
+    host_services.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn client_prunes_revoked_attachment_on_host_unshare_and_allows_reattach() {
+    let dir = temp_test_dir("prune-unshare");
+    let hub = MockMeshHub::new();
+
+    let host_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("host-unshare"));
+    let client_t =
+        Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("client-unshare"));
+
+    let host_cfg = TailCableConfig {
+        hostname: "host-kali".into(),
+        state_dir: dir.join("host"),
+        ..TailCableConfig::default()
+    };
+    let client_cfg = TailCableConfig {
+        hostname: "client-mac".into(),
+        state_dir: dir.join("client"),
+        ..TailCableConfig::default()
+    };
+    host_t
+        .start(host_cfg.to_mesh_config())
+        .await
+        .expect("start host");
+    client_t
+        .start(client_cfg.to_mesh_config())
+        .await
+        .expect("start client");
+
+    let host_daemon = TailCableDaemon::new(host_cfg, host_t).expect("host daemon");
+    let client_daemon = TailCableDaemon::new(client_cfg, client_t).expect("client daemon");
+
+    let host_services = host_daemon
+        .start_services(
+            EchoDataHandler::new(),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start host services");
+    let client_services = client_daemon
+        .start_services(
+            EchoDataHandler::new(),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start client services");
+
+    let host_ep = host_services.ipc.endpoint().clone();
+    let client_ep = client_services.ipc.endpoint().clone();
+
+    // 1. Host shares slot and publishes device; Client attaches.
+    assert!(matches!(
+        IpcClient::call(
+            &host_ep,
+            IpcRequest::Share {
+                slot_id: "2-3".into(),
+                share_mode: ShareMode::PortSticky(PhysicalSlotId::new("2", vec![3])),
+                policy: AccessPolicy::for_peers(["client-mac"]),
+            },
+        )
+        .await
+        .expect("share"),
+        IpcResponse::Shared { .. }
+    ));
+    host_daemon.leases().on_device_arrived(PresentUsbDevice {
+        bus_id: "2".into(),
+        port_chain: vec![3],
+        busid: "2-3".into(),
+        summary: sample_adb_device(),
+    });
+
+    let attached = match IpcClient::call(
+        &client_ep,
+        IpcRequest::Attach {
+            peer_addr: "host-kali".into(),
+            slot_id: "2-3".into(),
+            sticky: true,
+            control_port: None,
+        },
+    )
+    .await
+    .expect("attach")
+    {
+        IpcResponse::Attached { attachment } => *attachment,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    let bridge_addr = attached.local_bridge_addr.expect("bridge addr");
+
+    // Verify Client Status sees 1 active attachment.
+    match IpcClient::call(&client_ep, IpcRequest::Status)
+        .await
+        .expect("status")
+    {
+        IpcResponse::Status { attachments, .. } => assert_eq!(attachments.len(), 1),
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    // 2. Host unshares the slot -> pushes SlotRevoked -> Client automatically detaches & prunes!
+    assert!(matches!(
+        IpcClient::call(
+            &host_ep,
+            IpcRequest::Unshare {
+                slot_id: "2-3".into(),
+            },
+        )
+        .await
+        .expect("unshare"),
+        IpcResponse::Unshared { .. }
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match IpcClient::call(&client_ep, IpcRequest::Status)
+            .await
+            .expect("status poll")
+        {
+            IpcResponse::Status { attachments, .. } if attachments.is_empty() => break,
+            IpcResponse::Status { attachments, .. } => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "zombie attachment remained after Host Unshare: {attachments:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+
+    // Old local bridge listener must be shut down.
+    assert!(
+        TcpStream::connect(bridge_addr).await.is_err(),
+        "bridge listener should be closed after SlotRevoked"
+    );
+
+    // 3. Host re-shares slot -> Client can cleanly re-attach (no stale "already active" error!).
+    assert!(matches!(
+        IpcClient::call(
+            &host_ep,
+            IpcRequest::Share {
+                slot_id: "2-3".into(),
+                share_mode: ShareMode::PortSticky(PhysicalSlotId::new("2", vec![3])),
+                policy: AccessPolicy::for_peers(["client-mac"]),
+            },
+        )
+        .await
+        .expect("re-share"),
+        IpcResponse::Shared { .. }
+    ));
+    let reattached = match IpcClient::call(
+        &client_ep,
+        IpcRequest::Attach {
+            peer_addr: "host-kali".into(),
+            slot_id: "2-3".into(),
+            sticky: true,
+            control_port: None,
+        },
+    )
+    .await
+    .expect("re-attach")
+    {
+        IpcResponse::Attached { attachment } => *attachment,
+        other => panic!("expected Attached after unshare+reshare, got {other:?}"),
+    };
+    assert_eq!(reattached.attachment_id, "host-kali/2-3");
+
+    // 4. IpcRequest::Shutdown drains & shuts down active attachments cleanly.
+    assert!(matches!(
+        IpcClient::call(&client_ep, IpcRequest::Shutdown)
+            .await
+            .expect("client shutdown"),
+        IpcResponse::ShuttingDown
+    ));
+    match IpcClient::call(&client_ep, IpcRequest::Status)
+        .await
+        .expect("status post-shutdown")
+    {
+        IpcResponse::Status { attachments, .. } => assert!(attachments.is_empty()),
+        other => panic!("expected Status, got {other:?}"),
+    }
+
+    client_services.shutdown().await;
+    host_services.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn client_detaches_and_prunes_immediately_when_host_control_plane_drops() {
+    let dir = temp_test_dir("prune-eof");
+    let hub = MockMeshHub::new();
+
+    let host_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("host-eof"));
+    let client_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("client-eof"));
+
+    // Deliberately use a long 15s heartbeat so only ControlClient EOF (not heartbeat failure)
+    // can trigger prompt cleanup within < 1.5s!
+    let host_cfg = TailCableConfig {
+        hostname: "win-restart".into(),
+        state_dir: dir.join("host"),
+        lease_timeout_ms: 60_000,
+        heartbeat_interval_ms: 15_000,
+        ..TailCableConfig::default()
+    };
+    let client_cfg = TailCableConfig {
+        hostname: "mac-client".into(),
+        state_dir: dir.join("client"),
+        lease_timeout_ms: 60_000,
+        heartbeat_interval_ms: 15_000,
+        ..TailCableConfig::default()
+    };
+    host_t
+        .start(host_cfg.to_mesh_config())
+        .await
+        .expect("start host");
+    client_t
+        .start(client_cfg.to_mesh_config())
+        .await
+        .expect("start client");
+
+    let host_daemon = TailCableDaemon::new(host_cfg, host_t).expect("host daemon");
+    let client_daemon = TailCableDaemon::new(client_cfg, client_t).expect("client daemon");
+
+    let host_services = host_daemon
+        .start_services(
+            EchoDataHandler::new(),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start host services");
+    let client_services = client_daemon
+        .start_services(
+            EchoDataHandler::new(),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start client services");
+
+    let host_ep = host_services.ipc.endpoint().clone();
+    let client_ep = client_services.ipc.endpoint().clone();
+
+    assert!(matches!(
+        IpcClient::call(
+            &host_ep,
+            IpcRequest::Share {
+                slot_id: "3635-13.1".into(),
+                share_mode: ShareMode::PortSticky(PhysicalSlotId::new("3635", vec![13, 1])),
+                policy: AccessPolicy::for_peers(["mac-client"]),
+            },
+        )
+        .await
+        .expect("share"),
+        IpcResponse::Shared { .. }
+    ));
+    host_daemon.leases().on_device_arrived(PresentUsbDevice {
+        bus_id: "3635".into(),
+        port_chain: vec![13, 1],
+        busid: "3635-13.1".into(),
+        summary: sample_adb_device(),
+    });
+
+    let attached = match IpcClient::call(
+        &client_ep,
+        IpcRequest::Attach {
+            peer_addr: "win-restart".into(),
+            slot_id: "3635-13.1".into(),
+            sticky: true,
+            control_port: None,
+        },
+    )
+    .await
+    .expect("attach")
+    {
+        IpcResponse::Attached { attachment } => *attachment,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    let bridge_addr = attached.local_bridge_addr.expect("bridge addr");
+
+    // Simulate Host A stopping/restarting WITHOUT sending SlotRevoked (drops Control Plane TCP).
+    let started = tokio::time::Instant::now();
+    host_services.shutdown().await;
+
+    // Wait for supervisor task to exit on ControlClient::closed_signal(), strictly < 1.5s
+    // (10x faster than the 15s heartbeat interval!).
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        match IpcClient::call(&client_ep, IpcRequest::Status)
+            .await
+            .expect("status")
+        {
+            IpcResponse::Status { attachments, .. } if attachments.is_empty() => break,
+            IpcResponse::Status { attachments, .. } => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "attachment did not detach promptly on Control Plane EOF: {attachments:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => panic!("expected Status, got {other:?}"),
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "Control Plane EOF cleanup took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        TcpStream::connect(bridge_addr).await.is_err(),
+        "bridge listener should be closed promptly after Control Plane EOF"
+    );
+
+    client_services.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn control_client_call_returns_closed_immediately_after_read_task_eof_with_zero_receivers() {
+    use tailcable_proto::DEFAULT_CONTROL_PORT;
+
+    let dir = temp_test_dir("cc-eof");
+    let hub = MockMeshHub::new();
+    let host_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("eof-host"));
+    let client_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("eof-client"));
+
+    host_t
+        .start(MeshConfig {
+            hostname: "eof-host".into(),
+            state_dir: dir.join("host"),
+            auth_key: None,
+            control_url: None,
+            ephemeral: true,
+        })
+        .await
+        .expect("start host");
+    client_t
+        .start(MeshConfig {
+            hostname: "eof-client".into(),
+            state_dir: dir.join("client"),
+            auth_key: None,
+            control_url: None,
+            ephemeral: true,
+        })
+        .await
+        .expect("start client");
+
+    let leases = Arc::new(PortStickyLeaseManager::new(LeaseManagerConfig::default()));
+    let server = ControlServer::start(
+        Arc::clone(&host_t) as _,
+        leases,
+        DEFAULT_CONTROL_PORT,
+        ControlServerConfig::default(),
+    )
+    .await
+    .expect("start control server");
+
+    // Deliberately do NOT call `closed_signal()` yet so `closed_tx.receiver_count() == 0`!
+    let client = ControlClient::connect(client_t.as_ref(), "eof-host", DEFAULT_CONTROL_PORT)
+        .await
+        .expect("connect control client");
+    assert!(!client.is_closed());
+    assert!(client.list_shared_slots().await.expect("list").is_empty());
+
+    // Shut down server -> triggers `read_task` EOF while `receiver_count() == 0`.
+    server.shutdown().await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !client.is_closed() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ControlClient::is_closed() did not flip to true when receiver_count == 0"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Late subscriber MUST immediately observe `true`.
+    let late_rx = client.closed_signal();
+    assert!(*late_rx.borrow());
+
+    // Post-EOF RPC MUST fail immediately with `ControlClosed` (never hang in pending map!).
+    let rpc_res = tokio::time::timeout(Duration::from_millis(500), client.list_shared_slots())
+        .await
+        .expect("post-EOF RPC must not hang");
+    assert!(
+        matches!(rpc_res, Err(DaemonError::ControlClosed)),
+        "expected DaemonError::ControlClosed, got {rpc_res:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

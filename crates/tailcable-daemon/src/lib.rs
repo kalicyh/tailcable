@@ -136,7 +136,7 @@ pub struct TailCableDaemon {
     leases: Arc<PortStickyLeaseManager>,
     wiring: StdRwLock<RuntimeWiring>,
     local_devices: Mutex<Vec<LocalUsbDeviceInfo>>,
-    attachments: Mutex<HashMap<String, StickyAttachHandle>>,
+    attachments: Arc<Mutex<HashMap<String, StickyAttachHandle>>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -168,7 +168,7 @@ impl TailCableDaemon {
             leases,
             wiring: StdRwLock::new(RuntimeWiring::default()),
             local_devices: Mutex::new(Vec::new()),
-            attachments: Mutex::new(HashMap::new()),
+            attachments: Arc::new(Mutex::new(HashMap::new())),
             shutdown_tx,
         }))
     }
@@ -325,7 +325,7 @@ impl TailCableDaemon {
                     .unwrap_or_else(|| SysStorageVolumeResolver::new() as _),
                 guard
                     .prefer_host_storage_fastpath
-                    .unwrap_or(cfg!(target_os = "macos")),
+                    .unwrap_or(cfg!(any(target_os = "macos", target_os = "windows"))),
             )
         };
         let hotplug = HostHotplugBridge::with_storage_fastpath(
@@ -443,6 +443,7 @@ impl TailCableDaemon {
             data,
             ipc,
             hotplug: None,
+            attachments: Arc::clone(&self.attachments),
         })
     }
 
@@ -488,6 +489,11 @@ impl TailCableDaemon {
         services.hotplug = hotplug_handle;
         Ok(services)
     }
+
+    async fn prune_finished_attachments(&self) {
+        let mut guard = self.attachments.lock().await;
+        guard.retain(|_, handle| !handle.is_finished());
+    }
 }
 
 /// Active server handles owned by a running [`TailCableDaemon`].
@@ -496,11 +502,20 @@ pub struct RunningDaemonServices {
     pub data: DataPlaneServerHandle,
     pub ipc: IpcServerHandle,
     pub hotplug: Option<HostHotplugHandle>,
+    attachments: Arc<Mutex<HashMap<String, StickyAttachHandle>>>,
 }
 
 impl RunningDaemonServices {
-    /// Gracefully stops hotplug watcher, IPC, Data Plane, and Control Plane listeners.
+    /// Gracefully detaches active client attachments (VHCI & WebDAV mounts) and stops
+    /// hotplug watcher, IPC, Data Plane, and Control Plane listeners.
     pub async fn shutdown(self) {
+        let drained: Vec<StickyAttachHandle> = {
+            let mut guard = self.attachments.lock().await;
+            guard.drain().map(|(_, handle)| handle).collect()
+        };
+        for handle in drained {
+            handle.shutdown().await;
+        }
         if let Some(hotplug) = self.hotplug {
             hotplug.shutdown().await;
         }
@@ -517,7 +532,8 @@ impl IpcHandler for TailCableDaemon {
             IpcRequest::Status => match self.transport.status().await {
                 Ok(mesh) => {
                     let shared_slots = self.leases.list_shared_slots();
-                    let guard = self.attachments.lock().await;
+                    let mut guard = self.attachments.lock().await;
+                    guard.retain(|_, handle| !handle.is_finished());
                     let mut attachments = Vec::with_capacity(guard.len());
                     for handle in guard.values() {
                         attachments.push(handle.info().await);
@@ -639,6 +655,7 @@ impl IpcHandler for TailCableDaemon {
                 sticky,
                 control_port,
             } => {
+                self.prune_finished_attachments().await;
                 let attachment_id = format!("{peer_addr}/{slot_id}");
                 if self.attachments.lock().await.contains_key(&attachment_id) {
                     return IpcResponse::Error {
@@ -697,7 +714,14 @@ impl IpcHandler for TailCableDaemon {
                 }
             }
             IpcRequest::Detach { attachment_id } => {
-                let removed = self.attachments.lock().await.remove(&attachment_id);
+                // Remove target first so an already-finished attachment cleanly returns
+                // `Detached` instead of `not found`, while also pruning any other stale handles.
+                let removed = {
+                    let mut guard = self.attachments.lock().await;
+                    let removed = guard.remove(&attachment_id);
+                    guard.retain(|_, handle| !handle.is_finished());
+                    removed
+                };
                 let Some(handle) = removed else {
                     return IpcResponse::Error {
                         message: format!("attachment '{attachment_id}' not found"),
@@ -842,7 +866,14 @@ impl IpcHandler for TailCableDaemon {
                 }
             }
             IpcRequest::Shutdown => {
-                let _ = self.shutdown_tx.send(true);
+                let drained: Vec<StickyAttachHandle> = {
+                    let mut guard = self.attachments.lock().await;
+                    guard.drain().map(|(_, handle)| handle).collect()
+                };
+                for handle in drained {
+                    handle.shutdown().await;
+                }
+                self.shutdown_tx.send_replace(true);
                 IpcResponse::ShuttingDown
             }
         }

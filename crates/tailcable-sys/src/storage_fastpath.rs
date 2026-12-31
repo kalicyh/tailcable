@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, SysError};
+use crate::{EnumeratedUsbDevice, Result, SysError};
 
 /// A single mounted filesystem partition belonging to a physical USB storage device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -772,8 +772,330 @@ pub fn parse_windows_net_use_drive(stdout: &str, stderr: &str) -> Option<String>
 }
 
 // ============================================================================
+// Pure Windows Host USB Storage Volume JSON Parser
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum OneOrMany<T> {
+    Many(Vec<T>),
+    One(T),
+}
+
+impl<T> OneOrMany<T> {
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::Many(v) => v,
+            Self::One(item) => vec![item],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WindowsLogicalDiskJson {
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    volume_name: String,
+    #[serde(default)]
+    drive_type: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WindowsUsbDiskJson {
+    #[serde(default)]
+    pnp_device_id: String,
+    #[serde(default)]
+    serial: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    parent_ids: Option<OneOrMany<String>>,
+    #[serde(default)]
+    volumes: Option<OneOrMany<WindowsLogicalDiskJson>>,
+}
+
+/// Normalizes a Windows drive root (`"E:"`, `"e:\\"`, `"E:/"`) into uppercase
+/// `"E:"`. Strictly rejects UNC paths, subdirectories, relative paths, and
+/// malformed strings.
+fn normalize_windows_drive_letter(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_suffix('\\')
+        .or_else(|| trimmed.strip_suffix('/'))
+        .unwrap_or(trimmed);
+    let bytes = stripped.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `drive_colon` (`"E:"`) is a safe, non-system Windows USB
+/// logical drive. Strictly rejects `system_drive` (defaulting to `"C:"`).
+fn is_safe_windows_usb_drive(drive_colon: &str, system_drive: &str) -> bool {
+    let sys = normalize_windows_drive_letter(system_drive).unwrap_or_else(|| "C:".to_string());
+    !drive_colon.eq_ignore_ascii_case(&sys)
+}
+
+fn windows_disk_all_ids(disk: &WindowsUsbDiskJson) -> Vec<String> {
+    let mut ids = Vec::new();
+    let pnp = disk.pnp_device_id.trim();
+    if !pnp.is_empty() {
+        ids.push(pnp.to_string());
+    }
+    if let Some(parents) = &disk.parent_ids {
+        for p in parents.clone().into_vec() {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                ids.push(trimmed.to_string());
+            }
+        }
+    }
+    ids
+}
+
+fn windows_disk_matches_instance_id(disk: &WindowsUsbDiskJson, instance_id: &str) -> bool {
+    let needle = instance_id.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    windows_disk_all_ids(disk)
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(needle))
+}
+
+fn windows_disk_matches_vid_pid(disk: &WindowsUsbDiskJson, vid: u16, pid: u16) -> bool {
+    let needle = format!("VID_{vid:04X}&PID_{pid:04X}");
+    windows_disk_all_ids(disk)
+        .iter()
+        .any(|id| id.to_ascii_uppercase().contains(&needle))
+}
+
+fn windows_disk_matches_serial(disk: &WindowsUsbDiskJson, serial: &str) -> bool {
+    let needle = serial.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let disk_sn = disk.serial.trim();
+    if !disk_sn.is_empty() {
+        let sn_base = disk_sn.split('&').next().unwrap_or(disk_sn);
+        if disk_sn.eq_ignore_ascii_case(needle) || sn_base.eq_ignore_ascii_case(needle) {
+            return true;
+        }
+    }
+    windows_disk_all_ids(disk).iter().any(|id| {
+        let instance_part = id.rsplit('\\').next().unwrap_or(id).trim();
+        let instance_base = instance_part.split('&').next().unwrap_or(instance_part);
+        instance_part.eq_ignore_ascii_case(needle) || instance_base.eq_ignore_ascii_case(needle)
+    })
+}
+
+/// Parses the JSON output produced by the Windows CIM/PnP USB disk query and
+/// resolves the mounted filesystem volume(s) for a specific physical USB
+/// storage device.
+///
+/// Match priority:
+/// 1. Exact case-insensitive `windows_instance_id` match against `pnp_device_id` / `parent_ids`.
+/// 2. `VID_{vid:04X}&PID_{pid:04X}` + `serial` match.
+/// 3. Unique `VID_{vid:04X}&PID_{pid:04X}` match across all USB disks (refuses ambiguous matches).
+///
+/// Security: strictly rejects `system_drive` (e.g. `C:`), UNC paths, and non-root paths.
+pub fn parse_windows_usb_volumes_json(
+    json: &str,
+    vid: u16,
+    pid: u16,
+    serial: Option<&str>,
+    windows_instance_id: Option<&str>,
+    system_drive: &str,
+) -> Result<StorageExportRoot> {
+    let trimmed = json.trim().trim_start_matches('\u{feff}');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return Err(SysError::FastPath(format!(
+            "no mounted USB storage disks found on Windows host for {vid:04x}:{pid:04x}"
+        )));
+    }
+
+    let parsed: Option<OneOrMany<WindowsUsbDiskJson>> =
+        serde_json::from_str(trimmed).map_err(|e| {
+            SysError::FastPath(format!("failed to parse Windows USB disk volume JSON: {e}"))
+        })?;
+    let disks = parsed.map(OneOrMany::into_vec).unwrap_or_default();
+    if disks.is_empty() {
+        return Err(SysError::FastPath(format!(
+            "no mounted USB storage disks found on Windows host for {vid:04x}:{pid:04x}"
+        )));
+    }
+
+    // Priority 1: exact case-insensitive `windows_instance_id` match.
+    let selected: Vec<&WindowsUsbDiskJson> =
+        if let Some(inst) = windows_instance_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let p1: Vec<&WindowsUsbDiskJson> = disks
+                .iter()
+                .filter(|d| windows_disk_matches_instance_id(d, inst))
+                .collect();
+            if !p1.is_empty() {
+                p1
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+    // Priority 2: VID:PID + serial match.
+    let selected = if !selected.is_empty() {
+        selected
+    } else if let Some(sn) = serial.map(str::trim).filter(|s| !s.is_empty()) {
+        let p2: Vec<&WindowsUsbDiskJson> = disks
+            .iter()
+            .filter(|d| {
+                windows_disk_matches_vid_pid(d, vid, pid) && windows_disk_matches_serial(d, sn)
+            })
+            .collect();
+        if p2.len() > 1 {
+            return Err(SysError::FastPath(format!(
+                "ambiguous Windows USB storage match for {vid:04x}:{pid:04x} (serial `{sn}` matched {} disks)",
+                p2.len()
+            )));
+        }
+        p2
+    } else {
+        Vec::new()
+    };
+
+    // Priority 3: unique VID:PID match across all USB disks (refuse ambiguous fallback).
+    let selected = if !selected.is_empty() {
+        selected
+    } else {
+        let p3: Vec<&WindowsUsbDiskJson> = disks
+            .iter()
+            .filter(|d| windows_disk_matches_vid_pid(d, vid, pid))
+            .collect();
+        if p3.len() > 1 {
+            return Err(SysError::FastPath(format!(
+                "ambiguous Windows USB storage match: {} USB disks share VID:PID {vid:04x}:{pid:04x} without a unique instance ID or serial",
+                p3.len()
+            )));
+        }
+        p3
+    };
+
+    if selected.is_empty() {
+        return Err(SysError::FastPath(format!(
+            "no Windows USB storage disk matched {vid:04x}:{pid:04x}"
+        )));
+    }
+
+    let mut volumes = Vec::new();
+    let mut seen_drives = BTreeSet::new();
+    let mut fallback_label: Option<String> = None;
+
+    for disk in &selected {
+        let model = disk.model.trim();
+        if fallback_label.is_none() && !model.is_empty() {
+            fallback_label = Some(model.to_string());
+        }
+        let Some(disk_vols) = &disk.volumes else {
+            continue;
+        };
+        for vol in disk_vols.clone().into_vec() {
+            // Allow Removable (2), Local Fixed (3 — external USB SSD/HDD), or omitted/0.
+            // Reject Network/WebDAV (4), CD-ROM (5), RAM Disk (6).
+            if let Some(dt) = vol.drive_type {
+                if !matches!(dt, 0 | 2 | 3) {
+                    continue;
+                }
+            }
+            let Some(drive) = normalize_windows_drive_letter(&vol.device_id) else {
+                continue;
+            };
+            if !is_safe_windows_usb_drive(&drive, system_drive) {
+                continue;
+            }
+            if !seen_drives.insert(drive.clone()) {
+                continue;
+            }
+            let label = vol.volume_name.trim();
+            let volume_name = if !label.is_empty() {
+                label.to_string()
+            } else {
+                format!("Drive {}", drive.trim_end_matches(':'))
+            };
+            volumes.push(MountedUsbVolume {
+                volume_name,
+                mount_path: PathBuf::from(format!("{drive}\\")),
+                bsd_device: Some(drive),
+            });
+        }
+    }
+
+    match volumes.len() {
+        0 => Err(SysError::FastPath(format!(
+            "Windows USB storage device {vid:04x}:{pid:04x} matched a disk, but it has no safe mounted drive letter (or only rejected system/non-drive paths)"
+        ))),
+        1 => {
+            let v = volumes.remove(0);
+            Ok(StorageExportRoot::SingleVolume {
+                name: v.volume_name,
+                path: v.mount_path,
+            })
+        }
+        _ => {
+            let label = fallback_label.unwrap_or_else(|| volumes[0].volume_name.clone());
+            Ok(StorageExportRoot::MultiVolume { label, volumes })
+        }
+    }
+}
+
+// ============================================================================
 // Live OS Host Volume Resolution & Client WebDAV Mount / Unmount
 // ============================================================================
+
+/// Resolves the mounted filesystem volume(s) backing a physical USB Mass Storage
+/// [`EnumeratedUsbDevice`] on the current host OS (macOS, Windows, or Linux).
+///
+/// Prefer this over [`resolve_usb_storage_volumes`] so Windows hosts can match
+/// by exact `windows_instance_id` before falling back to `VID:PID` + serial.
+pub fn resolve_usb_storage_volumes_for_device(
+    dev: &EnumeratedUsbDevice,
+) -> Result<StorageExportRoot> {
+    #[cfg(target_os = "macos")]
+    {
+        resolve_macos_live_volumes(
+            dev.summary.vid,
+            dev.summary.pid,
+            dev.summary.serial.as_deref(),
+            dev.location_id,
+            &dev.bus_id,
+            &dev.port_chain,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        resolve_linux_live_volumes(&dev.bus_id, &dev.port_chain)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        resolve_windows_live_volumes(
+            dev.summary.vid,
+            dev.summary.pid,
+            dev.summary.serial.as_deref(),
+            dev.windows_instance_id.as_deref(),
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = dev;
+        Err(SysError::UnsupportedPlatform(
+            "USB storage volume resolution is unsupported on this OS".to_string(),
+        ))
+    }
+}
 
 /// Resolves the mounted filesystem volume(s) backing a physical USB Mass Storage
 /// device on the current host OS.
@@ -796,10 +1118,8 @@ pub fn resolve_usb_storage_volumes(
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (vid, pid, serial, location_id, bus_id, port_chain);
-        Err(SysError::UnsupportedPlatform(
-            "Windows Host A exports USB storage natively via raw USB/IP block passthrough (file-level storage fast-path is not needed on Windows host)".to_string(),
-        ))
+        let _ = (location_id, bus_id, port_chain);
+        resolve_windows_live_volumes(vid, pid, serial, None)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -808,6 +1128,134 @@ pub fn resolve_usb_storage_volumes(
             "USB storage volume resolution is unsupported on this OS".to_string(),
         ))
     }
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_windows_live_volumes(
+    vid: u16,
+    pid: u16,
+    serial: Option<&str>,
+    windows_instance_id: Option<&str>,
+) -> Result<StorageExportRoot> {
+    use std::io::Read as _;
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const QUERY_TIMEOUT: Duration = Duration::from_secs(6);
+
+    // Query Win32_DiskDrive (both USBSTOR and UASP SCSI USB disks), walk up to
+    // 2 PnP parents via DEVPKEY_Device_Parent, and resolve associated
+    // Win32_DiskPartition -> Win32_LogicalDisk entries as UTF-8 JSON.
+    const PS_SCRIPT: &str = r#"
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [Console]::OutputEncoding
+$ErrorActionPreference = 'SilentlyContinue'
+$disks = @(Get-CimInstance -ClassName Win32_DiskDrive | Where-Object { $_.InterfaceType -eq 'USB' -or $_.PNPDeviceID -like 'USBSTOR\*' -or $_.PNPDeviceID -like 'SCSI\*' })
+$result = @(foreach ($d in $disks) {
+  $parents = @()
+  $cur = [string]$d.PNPDeviceID
+  for ($i = 0; $i -lt 2 -and -not [string]::IsNullOrWhiteSpace($cur); $i++) {
+    $prop = Get-PnpDeviceProperty -InstanceId $cur -KeyName 'DEVPKEY_Device_Parent' -ErrorAction SilentlyContinue
+    $p = if ($prop -and $null -ne $prop.Data) { [string]$prop.Data } else { '' }
+    if ([string]::IsNullOrWhiteSpace($p)) { break }
+    $parents += $p
+    $cur = $p
+  }
+  $isUsb = ($d.InterfaceType -eq 'USB') -or ($d.PNPDeviceID -like 'USBSTOR\*') -or (@($parents | Where-Object { $_ -like 'USB\*' }).Count -gt 0)
+  if (-not $isUsb) { continue }
+  $vols = @()
+  $parts = @(Get-CimAssociatedInstance -InputObject $d -ResultClassName Win32_DiskPartition)
+  foreach ($part in $parts) {
+    $lds = @(Get-CimAssociatedInstance -InputObject $part -ResultClassName Win32_LogicalDisk)
+    foreach ($ld in $lds) {
+      if (-not [string]::IsNullOrWhiteSpace($ld.DeviceID)) {
+        $vols += [pscustomobject]@{
+          device_id   = [string]$ld.DeviceID
+          volume_name = if ($null -ne $ld.VolumeName) { [string]$ld.VolumeName } else { '' }
+          drive_type  = [int]$ld.DriveType
+        }
+      }
+    }
+  }
+  [pscustomobject]@{
+    pnp_device_id = [string]$d.PNPDeviceID
+    serial        = if ($null -ne $d.SerialNumber) { [string]$d.SerialNumber } else { '' }
+    model         = if ($null -ne $d.Model) { [string]$d.Model } else { '' }
+    parent_ids    = @($parents)
+    volumes       = @($vols)
+  }
+})
+ConvertTo-Json -InputObject @($result) -Depth 4 -Compress
+"#;
+
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| SysError::FastPath(format!("failed to spawn powershell.exe: {e}")))?;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + QUERY_TIMEOUT;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(SysError::FastPath(
+                        "timed out querying Windows USB disk volumes via powershell.exe (6s)"
+                            .to_string(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if !status.success() {
+        return Err(SysError::CommandFailed {
+            program: "powershell.exe".to_string(),
+            status: status.code(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).trim().to_string(),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let system_drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    parse_windows_usb_volumes_json(
+        &stdout,
+        vid,
+        pid,
+        serial,
+        windows_instance_id,
+        &system_drive,
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -1764,6 +2212,165 @@ mod tests {
             "/media/alice/USB"
         )));
         assert!(is_safe_linux_volume_mount_path(Path::new("/mnt/usb")));
+    }
+
+    #[test]
+    fn windows_usb_volumes_json_single_multivolume_uasp_disambiguation_and_security() {
+        // 1. Single-object JSON (PowerShell 5.1 unrolled single disk + single volume object)
+        let single_obj_json = r#"{
+            "pnp_device_id": "USBSTOR\\DISK&VEN_SANDISK&PROD_ULTRA&REV_1.00\\4C53000123456789&0",
+            "serial": "4C53000123456789",
+            "model": "SanDisk Ultra USB Device",
+            "parent_ids": "USB\\VID_0781&PID_5581\\4C53000123456789",
+            "volumes": { "device_id": "E:", "volume_name": "我的U盘", "drive_type": 2 }
+        }"#;
+        let single = parse_windows_usb_volumes_json(
+            single_obj_json,
+            0x0781,
+            0x5581,
+            Some("4C53000123456789"),
+            Some("USB\\VID_0781&PID_5581\\4C53000123456789"),
+            "C:",
+        )
+        .expect("single-object Windows JSON should resolve");
+        assert_eq!(
+            single,
+            StorageExportRoot::SingleVolume {
+                name: "我的U盘".to_string(),
+                path: PathBuf::from(r"E:\"),
+            }
+        );
+
+        // 2. Multi-partition Ventoy + EFI drive
+        let ventoy_json = r#"[{
+            "pnp_device_id": "USBSTOR\\DISK&VEN_GENERIC&PROD_FLASH\\AA11BB22&0",
+            "serial": "AA11BB22",
+            "model": "Ventoy Flash",
+            "parent_ids": ["USB\\VID_346D&PID_5678\\AA11BB22"],
+            "volumes": [
+                { "device_id": "E:", "volume_name": "Ventoy", "drive_type": 2 },
+                { "device_id": "F:", "volume_name": "VTOYEFI", "drive_type": 2 }
+            ]
+        }]"#;
+        let multi = parse_windows_usb_volumes_json(ventoy_json, 0x346d, 0x5678, None, None, "C:")
+            .expect("Ventoy multi-partition should resolve");
+        assert_eq!(
+            multi,
+            StorageExportRoot::MultiVolume {
+                label: "Ventoy Flash".to_string(),
+                volumes: vec![
+                    MountedUsbVolume {
+                        volume_name: "Ventoy".to_string(),
+                        mount_path: PathBuf::from(r"E:\"),
+                        bsd_device: Some("E:".to_string()),
+                    },
+                    MountedUsbVolume {
+                        volume_name: "VTOYEFI".to_string(),
+                        mount_path: PathBuf::from(r"F:\"),
+                        bsd_device: Some("F:".to_string()),
+                    },
+                ],
+            }
+        );
+
+        // 3. UASP SCSI disk matched via grandparent USB instance ID (2 hops up)
+        let uasp_json = r#"[{
+            "pnp_device_id": "SCSI\\DISK&VEN_SAMSUNG&PROD_PSSD_T7\\7&1A2B3C4D&0&000000",
+            "serial": "S5XYNJ0R123456",
+            "model": "Samsung PSSD T7",
+            "parent_ids": [
+                "USB\\VID_04E8&PID_61F5&MI_00\\6&9F8E7D6C&0&0000",
+                "USB\\VID_04E8&PID_61F5\\S5XYNJ0R123456"
+            ],
+            "volumes": [{ "device_id": "G:", "volume_name": "T7_SSD", "drive_type": 3 }]
+        }]"#;
+        let uasp = parse_windows_usb_volumes_json(
+            uasp_json,
+            0x04e8,
+            0x61f5,
+            Some("S5XYNJ0R123456"),
+            Some("usb\\vid_04e8&pid_61f5\\s5xynj0r123456"),
+            "C:",
+        )
+        .expect("UASP grandparent match should resolve");
+        assert_eq!(
+            uasp,
+            StorageExportRoot::SingleVolume {
+                name: "T7_SSD".to_string(),
+                path: PathBuf::from(r"G:\"),
+            }
+        );
+
+        // 4. Two identical VID:PID drives disambiguated by instance ID / serial, and ambiguous refused
+        let dual_json = r#"[
+            {
+                "pnp_device_id": "USBSTOR\\DISK&VEN_SANDISK\\SN_ALPHA&0",
+                "serial": "SN_ALPHA",
+                "model": "SanDisk",
+                "parent_ids": ["USB\\VID_0781&PID_5581\\SN_ALPHA"],
+                "volumes": [{ "device_id": "E:", "volume_name": "ALPHA", "drive_type": 2 }]
+            },
+            {
+                "pnp_device_id": "USBSTOR\\DISK&VEN_SANDISK\\SN_BETA&0",
+                "serial": "SN_BETA",
+                "model": "SanDisk",
+                "parent_ids": ["USB\\VID_0781&PID_5581\\SN_BETA"],
+                "volumes": [{ "device_id": "F:", "volume_name": "BETA", "drive_type": 2 }]
+            }
+        ]"#;
+        let by_inst = parse_windows_usb_volumes_json(
+            dual_json,
+            0x0781,
+            0x5581,
+            None,
+            Some("USB\\VID_0781&PID_5581\\SN_BETA"),
+            "C:",
+        )
+        .expect("instance ID must disambiguate identical VID:PID drives");
+        assert_eq!(
+            by_inst,
+            StorageExportRoot::SingleVolume {
+                name: "BETA".to_string(),
+                path: PathBuf::from(r"F:\"),
+            }
+        );
+
+        let by_serial =
+            parse_windows_usb_volumes_json(dual_json, 0x0781, 0x5581, Some("sn_alpha"), None, "C:")
+                .expect("serial must disambiguate identical VID:PID drives");
+        assert_eq!(
+            by_serial,
+            StorageExportRoot::SingleVolume {
+                name: "ALPHA".to_string(),
+                path: PathBuf::from(r"E:\"),
+            }
+        );
+
+        assert!(
+            parse_windows_usb_volumes_json(dual_json, 0x0781, 0x5581, None, None, "C:").is_err(),
+            "ambiguous VID:PID without instance ID or serial must fail"
+        );
+
+        // 5. Security: strictly reject system drive (C:), UNC paths, subdirs, and network drives
+        let unsafe_json = r#"[{
+            "pnp_device_id": "USBSTOR\\DISK&VEN_TEST\\BAD1&0",
+            "parent_ids": ["USB\\VID_1234&PID_5678\\BAD1"],
+            "volumes": [
+                { "device_id": "C:", "volume_name": "Windows", "drive_type": 3 },
+                { "device_id": "\\\\evil\\share", "volume_name": "UNC", "drive_type": 2 },
+                { "device_id": "E:\\Windows", "volume_name": "Subdir", "drive_type": 2 },
+                { "device_id": "Z:", "volume_name": "WebDAVLoop", "drive_type": 4 }
+            ]
+        }]"#;
+        assert!(
+            parse_windows_usb_volumes_json(unsafe_json, 0x1234, 0x5678, None, None, "C:").is_err(),
+            "system drive, UNC, subdir, and network drive must all be rejected"
+        );
+
+        // Empty / null outputs fail cleanly
+        assert!(parse_windows_usb_volumes_json("", 0x1234, 0x5678, None, None, "C:").is_err());
+        assert!(parse_windows_usb_volumes_json("null", 0x1234, 0x5678, None, None, "C:").is_err());
+        assert!(parse_windows_usb_volumes_json("[]", 0x1234, 0x5678, None, None, "C:").is_err());
     }
 
     #[test]

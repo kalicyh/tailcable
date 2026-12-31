@@ -27,9 +27,9 @@ pub mod storage_fastpath;
 pub mod windows_driver;
 
 pub use storage_fastpath::{
-    default_storage_mount_root, mount_webdav_volume, resolve_usb_storage_volumes,
-    sanitize_volume_dir_name, unmount_webdav_volume, MountedUsbVolume, StorageExportRoot,
-    StorageMountInfo,
+    default_storage_mount_root, mount_webdav_volume, parse_windows_usb_volumes_json,
+    resolve_usb_storage_volumes, resolve_usb_storage_volumes_for_device, sanitize_volume_dir_name,
+    unmount_webdav_volume, MountedUsbVolume, StorageExportRoot, StorageMountInfo,
 };
 
 #[cfg(target_os = "linux")]
