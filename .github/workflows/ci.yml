@@ -14,8 +14,9 @@ permissions:
   contents: read
 
 jobs:
-  windows-x86_64:
-    name: Windows x86_64 (CLI + Desktop UI + Pre-release)
+  windows-prerelease:
+    name: Windows x86_64 (Fast Pre-release)
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -31,7 +32,7 @@ jobs:
         with:
           msystem: MINGW64
           suppress-deprecation-warnings: msystem-mingw64
-          update: true
+          update: false
           cache: true
           install: >-
             mingw-w64-x86_64-gcc
@@ -53,18 +54,55 @@ jobs:
           "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$mingwBin\x86_64-w64-mingw32-gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C link-arg=-static-libgcc -C link-arg=-Wl,-Bstatic -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Setup Go
+      - name: Cache prebuilt Go tsnet archive
+        id: tsnet_cache
+        uses: actions/cache@v6
+        with:
+          path: .ci-cache/tsnet/libtsnet_bridge.a
+          key: tsnet-go-windows-gnu-v1-${{ hashFiles('crates/tailcable-net-tsnet/go/**') }}
+
+      - name: Setup Go (cache miss only)
+        if: steps.tsnet_cache.outputs.cache-hit != 'true'
         uses: actions/setup-go@v7
         with:
           go-version-file: crates/tailcable-net-tsnet/go/go.mod
           cache: true
           cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
 
+      - name: Build prebuilt Go tsnet archive (cache miss only)
+        if: steps.tsnet_cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          mkdir -p .ci-cache/tsnet
+          OUT_WIN="$(cygpath -w "$PWD/.ci-cache/tsnet/libtsnet_bridge.a")"
+          (cd crates/tailcable-net-tsnet/go && go build -buildmode=c-archive -trimpath -o "$OUT_WIN" .)
+          ls -lh .ci-cache/tsnet/libtsnet_bridge.a
+
+      - name: Export TAILCABLE_PREBUILT_TSNET_ARCHIVE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = (Resolve-Path -LiteralPath ".ci-cache\tsnet\libtsnet_bridge.a").Path
+          $size = (Get-Item -LiteralPath $archive).Length
+          if ($size -le 0) {
+            throw "Prebuilt tsnet archive is empty: $archive"
+          }
+          Write-Host "Using prebuilt tsnet archive ($size bytes): $archive"
+          "TAILCABLE_PREBUILT_TSNET_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Setup Rust (MSVC + MinGW GNU)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc, x86_64-pc-windows-gnu
-          components: clippy, rustfmt
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -78,65 +116,24 @@ jobs:
           cache: pnpm
           cache-dependency-path: desktop/pnpm-lock.yaml
 
-      - name: Cache Cargo artifacts
+      - name: Cache Cargo artifacts (release-only)
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             .
             desktop/src-tauri
-          shared-key: windows-x86_64-unified
+          shared-key: windows-prerelease-v2
+          cache-on-failure: true
 
-      - name: Print toolchain versions
+      - name: Build Release CLI Binary (tailcable.exe via MinGW GNU, fast CI profile)
         shell: bash
         env:
           CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
           CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
           AR: ${{ env.MINGW_BIN }}\ar.exe
           CGO_ENABLED: "1"
-        run: |
-          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
-          echo "MINGW_BIN=$MINGW_BIN"
-          echo "CC=$CC"
-          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"
-          which x86_64-w64-mingw32-gcc objdump
-          x86_64-w64-mingw32-gcc --version
-          go version
-          rustc --version
-          cargo --version
-
-      - name: Check workspace formatting
-        shell: bash
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy (x86_64-pc-windows-gnu)
-        shell: bash
-        env:
-          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
-          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
-          AR: ${{ env.MINGW_BIN }}\ar.exe
-          CGO_ENABLED: "1"
-        run: |
-          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
-          cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
-
-      - name: Run Workspace Tests (x86_64-pc-windows-gnu)
-        shell: bash
-        env:
-          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
-          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
-          AR: ${{ env.MINGW_BIN }}\ar.exe
-          CGO_ENABLED: "1"
-        run: |
-          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
-          cargo test --workspace --target x86_64-pc-windows-gnu
-
-      - name: Build Release Binary (tailcable.exe via MinGW GNU)
-        shell: bash
-        env:
-          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
-          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
-          AR: ${{ env.MINGW_BIN }}\ar.exe
-          CGO_ENABLED: "1"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
           cargo build --release -p tailcable-cli --target x86_64-pc-windows-gnu
@@ -189,40 +186,21 @@ jobs:
           path: target/x86_64-pc-windows-gnu/release/tailcable.exe
           retention-days: 7
 
-      - name: Install frontend dependencies, typecheck, test & build
+      - name: Build Desktop Frontend & Single-File Embedded TailCable.exe
         shell: pwsh
         working-directory: desktop
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           pnpm install --frozen-lockfile
-          pnpm typecheck
-          pnpm test
           pnpm build
-
-      - name: Check formatting, clippy & tests (desktop/src-tauri via MSVC)
-        shell: pwsh
-        working-directory: desktop/src-tauri
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo fmt --check
-          cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-          cargo test --target x86_64-pc-windows-msvc
-
-      - name: Build Single-File Embedded TailCable.exe (Pre-release)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: pwsh
-        working-directory: desktop
-        run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
           $env:TAILCABLE_EMBED_CLI_BIN = (Resolve-Path "..\target\x86_64-pc-windows-gnu\release\tailcable.exe").Path
           Write-Host "Embedding standalone CLI into TailCable.exe: $env:TAILCABLE_EMBED_CLI_BIN"
           cargo build --release --manifest-path src-tauri\Cargo.toml --target x86_64-pc-windows-msvc --features tauri/custom-protocol
 
       - name: Stage Single-File Windows Pre-release Bundle
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
@@ -264,7 +242,6 @@ jobs:
           EOF
 
       - name: Verify PE GUI Header, Embedded Size, Zip Layout & Generate SHA256SUMS-windows.txt
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -346,7 +323,6 @@ jobs:
           Get-Content "dist\SHA256SUMS-windows.txt"
 
       - name: Update Rolling prerelease Tag & Generate Notes
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         id: prerelease_meta
         shell: bash
         run: |
@@ -359,7 +335,7 @@ jobs:
 
           {
             printf '## TailCable Rolling Pre-release (`%s`)\n\n' "$SHORT_SHA"
-            printf 'Automated single-file Windows x86_64 pre-release built directly from the latest `main` commit — published immediately without waiting for macOS CI.\n\n'
+            printf 'Automated single-file Windows x86_64 pre-release built directly from the latest `main` commit — published immediately without waiting for checks or macOS CI.\n\n'
             printf -- '- **Commit**: [`%s`](https://github.com/%s/commit/%s) — %s\n' "$SHORT_SHA" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$COMMIT_SUBJECT"
             printf -- '- **Bundle**: `tailcable-prerelease-windows-x86_64.zip` (all-in-one single-file `TailCable.exe` with embedded standalone backend, `README.md`, and `WINDOWS_QUICKSTART.txt`)\n'
             printf -- '- **Checksums**: `SHA256SUMS-windows.txt`\n'
@@ -372,7 +348,6 @@ jobs:
           git push -f origin refs/tags/prerelease
 
       - name: Publish Rolling GitHub Pre-release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: prerelease
@@ -387,6 +362,179 @@ jobs:
             dist/tailcable-prerelease-windows-x86_64.zip
             dist/SHA256SUMS-windows.txt
 
+  windows-checks:
+    name: Windows x86_64 (Checks & Tests)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup MSYS2 MinGW-w64 x86_64 toolchain
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          suppress-deprecation-warnings: msystem-mingw64
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-winpthreads
+
+      - name: Configure MinGW-w64 C/Rust linker environment (scoped for GNU CLI only)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $mingwBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "mingw64\bin"
+          foreach ($tool in @("x86_64-w64-mingw32-gcc.exe", "x86_64-w64-mingw32-g++.exe", "ar.exe", "objdump.exe")) {
+            $toolPath = Join-Path $mingwBin $tool
+            if (-not (Test-Path $toolPath)) {
+              throw "Missing expected MinGW-w64 tool: $toolPath"
+            }
+          }
+          "MINGW_BIN=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$mingwBin\x86_64-w64-mingw32-gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C link-arg=-static-libgcc -C link-arg=-Wl,-Bstatic -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Cache prebuilt Go tsnet archive
+        id: tsnet_cache
+        uses: actions/cache@v6
+        with:
+          path: .ci-cache/tsnet/libtsnet_bridge.a
+          key: tsnet-go-windows-gnu-v1-${{ hashFiles('crates/tailcable-net-tsnet/go/**') }}
+
+      - name: Setup Go (cache miss only)
+        if: steps.tsnet_cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: crates/tailcable-net-tsnet/go/go.mod
+          cache: true
+          cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
+
+      - name: Build prebuilt Go tsnet archive (cache miss only)
+        if: steps.tsnet_cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          mkdir -p .ci-cache/tsnet
+          OUT_WIN="$(cygpath -w "$PWD/.ci-cache/tsnet/libtsnet_bridge.a")"
+          (cd crates/tailcable-net-tsnet/go && go build -buildmode=c-archive -trimpath -o "$OUT_WIN" .)
+          ls -lh .ci-cache/tsnet/libtsnet_bridge.a
+
+      - name: Export TAILCABLE_PREBUILT_TSNET_ARCHIVE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = (Resolve-Path -LiteralPath ".ci-cache\tsnet\libtsnet_bridge.a").Path
+          $size = (Get-Item -LiteralPath $archive).Length
+          if ($size -le 0) {
+            throw "Prebuilt tsnet archive is empty: $archive"
+          }
+          Write-Host "Using prebuilt tsnet archive ($size bytes): $archive"
+          "TAILCABLE_PREBUILT_TSNET_ARCHIVE=$archive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup Rust (MSVC + MinGW GNU)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc, x86_64-pc-windows-gnu
+          components: clippy, rustfmt
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Cache Cargo artifacts (checks & tests)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            desktop/src-tauri
+          shared-key: windows-checks-v2
+          cache-on-failure: true
+
+      - name: Print toolchain versions
+        shell: bash
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
+        run: |
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          echo "MINGW_BIN=$MINGW_BIN"
+          echo "CC=$CC"
+          echo "TAILCABLE_PREBUILT_TSNET_ARCHIVE=$TAILCABLE_PREBUILT_TSNET_ARCHIVE"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"
+          which x86_64-w64-mingw32-gcc objdump
+          x86_64-w64-mingw32-gcc --version
+          if command -v go >/dev/null 2>&1; then go version; else echo "go skipped (tsnet cache hit)"; fi
+          rustc --version
+          cargo --version
+
+      - name: Check workspace formatting
+        shell: bash
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (x86_64-pc-windows-gnu)
+        shell: bash
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
+        run: |
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+
+      - name: Run Workspace Tests (x86_64-pc-windows-gnu)
+        shell: bash
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
+        run: |
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          cargo test --workspace --target x86_64-pc-windows-gnu
+
+      - name: Install frontend dependencies, typecheck, test & build
+        shell: pwsh
+        working-directory: desktop
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm build
+
+      - name: Check formatting, clippy & tests (desktop/src-tauri via MSVC)
+        shell: pwsh
+        working-directory: desktop/src-tauri
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --check
+          cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          cargo test --target x86_64-pc-windows-msvc
+
   macos-arm64:
     name: macOS ARM64 (Workspace + Tauri v2 Desktop UI)
     runs-on: macos-latest
@@ -394,12 +542,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Go
+      - name: Cache prebuilt Go tsnet archive
+        id: tsnet_cache
+        uses: actions/cache@v6
+        with:
+          path: .ci-cache/tsnet/libtsnet_bridge.a
+          key: tsnet-go-macos-arm64-v1-${{ hashFiles('crates/tailcable-net-tsnet/go/**') }}
+
+      - name: Setup Go (cache miss only)
+        if: steps.tsnet_cache.outputs.cache-hit != 'true'
         uses: actions/setup-go@v7
         with:
           go-version-file: crates/tailcable-net-tsnet/go/go.mod
           cache: true
           cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
+
+      - name: Build prebuilt Go tsnet archive (cache miss only)
+        if: steps.tsnet_cache.outputs.cache-hit != 'true'
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-cache/tsnet
+          OUT_ABS="$PWD/.ci-cache/tsnet/libtsnet_bridge.a"
+          (cd crates/tailcable-net-tsnet/go && go build -buildmode=c-archive -trimpath -o "$OUT_ABS" .)
+          ls -lh "$OUT_ABS"
+
+      - name: Export TAILCABLE_PREBUILT_TSNET_ARCHIVE
+        run: |
+          set -euo pipefail
+          ARCHIVE="${{ github.workspace }}/.ci-cache/tsnet/libtsnet_bridge.a"
+          test -s "$ARCHIVE"
+          ls -lh "$ARCHIVE"
+          echo "TAILCABLE_PREBUILT_TSNET_ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -425,6 +600,7 @@ jobs:
             .
             desktop/src-tauri
           shared-key: macos-arm64-unified
+          cache-on-failure: true
 
       - name: Check shell script syntax
         run: |

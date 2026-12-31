@@ -1082,15 +1082,22 @@ async fn control_client_rpcs_do_not_deadlock_under_unconsumed_push_event_flood()
         .await
         .expect("acquire");
 
-    // Flood >300 push events (exceeding the 256-entry ring buffer) without ever draining recv_event.
-    for _ in 0..160 {
-        leases.on_device_departed("1", &[1], "flood");
-        leases.on_device_arrived(PresentUsbDevice {
-            bus_id: "1".into(),
-            port_chain: vec![1],
-            busid: "1-1".into(),
-            summary: sample_fastboot_device(),
-        });
+    // Flood >300 push events in two batches (yielding briefly in between so Batch 1 reaches
+    // ControlClient before Batch 2 genuinely overflows ControlClient's own 256-entry ring buffer).
+    for batch in 0..2 {
+        for _ in 0..100 {
+            leases.on_device_departed("1", &[1], "flood");
+            leases.on_device_arrived(PresentUsbDevice {
+                bus_id: "1".into(),
+                port_chain: vec![1],
+                busid: "1-1".into(),
+                summary: sample_fastboot_device(),
+            });
+        }
+        if batch == 0 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     // RPC calls must complete promptly without deadlocking on the unpolled event channel.
@@ -1108,15 +1115,29 @@ async fn control_client_rpcs_do_not_deadlock_under_unconsumed_push_event_flood()
     .expect("release must not deadlock")
     .expect("release ok");
 
-    // Verify draining after lag still yields recent events cleanly.
-    let ev = tokio::time::timeout(Duration::from_secs(2), ctrl.recv_event())
-        .await
-        .expect("recv event timeout")
-        .expect("recent event available after lag");
-    assert!(matches!(
-        ev,
-        HostPushEvent::SlotReenumerating { .. } | HostPushEvent::SlotDeviceReady { .. }
-    ));
+    // Verify draining after lag still yields recent slot lifecycle events cleanly,
+    // skipping any initial or periodic LinkTelemetry push frames.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut got_slot_event = false;
+    for _ in 0..16 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(remaining, ctrl.recv_event())
+            .await
+            .expect("recv event timeout")
+            .expect("recent event available after lag");
+        match ev {
+            HostPushEvent::LinkTelemetry(_) => continue,
+            HostPushEvent::SlotReenumerating { .. } | HostPushEvent::SlotDeviceReady { .. } => {
+                got_slot_event = true;
+                break;
+            }
+            other => panic!("unexpected event after flood: {other:?}"),
+        }
+    }
+    assert!(
+        got_slot_event,
+        "expected SlotReenumerating or SlotDeviceReady event after flood"
+    );
 
     server.shutdown().await;
 }
