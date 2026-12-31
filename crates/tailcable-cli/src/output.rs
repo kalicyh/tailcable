@@ -144,6 +144,7 @@ pub fn format_fast_path_kind(kind: FastPathKind) -> &'static str {
         FastPathKind::Serial => "serial",
         FastPathKind::Adb => "adb",
         FastPathKind::Storage => "storage",
+        FastPathKind::StorageNfs => "storage_nfs",
     }
 }
 
@@ -180,9 +181,13 @@ pub fn format_shared_slot_line(slot: &SharedSlotInfo) -> String {
     };
 
     let fast_path_desc = match slot.preferred_fast_path {
+        Some(FastPathKind::StorageNfs) => match slot.storage_volume_name.as_deref() {
+            Some(vol) if !vol.is_empty() => format!(" [Storage Fast-Path: {vol}] [NFSv3]"),
+            _ => " [Storage Fast-Path] [NFSv3]".to_string(),
+        },
         Some(FastPathKind::Storage) => match slot.storage_volume_name.as_deref() {
-            Some(vol) if !vol.is_empty() => format!(" [Storage Fast-Path: {vol}]"),
-            _ => " [Storage Fast-Path]".to_string(),
+            Some(vol) if !vol.is_empty() => format!(" [Storage Fast-Path: {vol}] [WebDAV]"),
+            _ => " [Storage Fast-Path] [WebDAV]".to_string(),
         },
         Some(FastPathKind::Adb) => " [ADB Fast-Path]".to_string(),
         Some(FastPathKind::Serial) => " [Serial Fast-Path]".to_string(),
@@ -235,14 +240,29 @@ pub fn format_attachment_lines(att: &LocalAttachmentInfo) -> String {
         att.lease_id
     );
     match att.fast_path {
+        Some(FastPathKind::StorageNfs) => {
+            if let Some(mount_path) = &att.mount_path {
+                match att.volume_name.as_deref() {
+                    Some(vol) if !vol.is_empty() => {
+                        let _ = writeln!(out, "    Mounted   : {mount_path} ({vol}, NFSv3)");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "    Mounted   : {mount_path} (NFSv3)");
+                    }
+                }
+            }
+            if let Some(nfs_url) = &att.webdav_url {
+                let _ = writeln!(out, "    NFSv3     : {nfs_url}");
+            }
+        }
         Some(FastPathKind::Storage) => {
             if let Some(mount_path) = &att.mount_path {
                 match att.volume_name.as_deref() {
                     Some(vol) if !vol.is_empty() => {
-                        let _ = writeln!(out, "    Mounted   : {mount_path} ({vol})");
+                        let _ = writeln!(out, "    Mounted   : {mount_path} ({vol}, WebDAV)");
                     }
                     _ => {
-                        let _ = writeln!(out, "    Mounted   : {mount_path}");
+                        let _ = writeln!(out, "    Mounted   : {mount_path} (WebDAV)");
                     }
                 }
             }

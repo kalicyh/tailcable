@@ -6,7 +6,7 @@ export type Locale = "zh-CN" | "en-US";
 export type ThemePreference = "dark" | "light" | "system";
 export type HostOs = "macos" | "windows" | "linux";
 export type TransportMode = "lan" | "hybrid" | "tailscale";
-export type FastPathKind = "serial" | "adb" | "storage";
+export type FastPathKind = "serial" | "adb" | "storage" | "storage_nfs";
 
 export type UsbSpeed =
   | "unknown"

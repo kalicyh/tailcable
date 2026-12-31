@@ -5,7 +5,7 @@
 //! - Sticky client auto-reattach supervisor across USB2/USB3 re-enumeration.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -20,9 +20,10 @@ use tailcable_proto::{
     InferredDeviceMode, PortAddress, ShareMode, SlotState, UsbDeviceSummary,
 };
 use tailcable_sys::{
-    compute_devid, default_topology_provider, mount_webdav_volume,
-    resolve_usb_storage_volumes_for_device, unmount_webdav_volume, AttachedPortHandle,
-    ClientVhciAdapter, EnumeratedUsbDevice, HotplugEvent, StorageExportRoot, TopologyProvider,
+    compute_devid, default_topology_provider, mount_nfs_volume, mount_webdav_volume,
+    resolve_usb_storage_volumes_for_device, sanitize_nfs_export_segment, unmount_storage_volume,
+    unmount_storage_volume_with_force, AttachedPortHandle, ClientVhciAdapter, EnumeratedUsbDevice,
+    HotplugEvent, StorageExportRoot, TopologyProvider,
 };
 use tailcable_usbip::{
     bridge_adb_stream_cancellable, open_adb_device_by_busid, AdbBridgeError, AdbUsbTransport,
@@ -43,6 +44,7 @@ use crate::config::TailCableConfig;
 use crate::control::{evaluate_flash_warning, ControlClient, FastPathGrant};
 use crate::ipc::{LocalAttachmentInfo, LocalUsbDeviceInfo};
 use crate::lease::{PortStickyLeaseManager, PresentUsbDevice};
+use crate::nfs::{serve_nfs_stream, NfsExportState, NfsServerConfig};
 use crate::webdav::{serve_webdav_stream, WebDavExportRoot, WebDavLockTable};
 use crate::{DaemonError, Result};
 
@@ -174,8 +176,55 @@ pub type EnumeratedDeviceMap = Arc<StdMutex<HashMap<String, EnumeratedUsbDevice>
 
 /// Shared `busid -> StorageExportRoot` cache populated by [`HostHotplugBridge`] on device
 /// capture and consulted by [`UsbIpDataHandler`] on every incoming [`FastPathKind::Storage`]
-/// WebDAV TCP connection (`< 1ms` fast path, avoiding per-connection OS volume probes).
+/// and [`FastPathKind::StorageNfs`] TCP connection (`< 1ms` fast path, avoiding per-connection
+/// OS volume probes).
 pub type StorageExportMap = Arc<StdMutex<HashMap<String, StorageExportRoot>>>;
+
+/// Shared per-`busid` cache of live [`NfsExportState`] instances paired with the
+/// [`StorageExportRoot`] they were built from.
+///
+/// Sharing one `Arc<NfsExportState>` across concurrent and reconnecting ONC-RPC TCP streams
+/// for the same `busid` preserves `session_gen` and `nfs_fh3` validity between `MOUNTv3`
+/// and `NFSv3` connections. Evicting an entry on hotplug disconnect, unshare, or root change
+/// calls [`NfsExportState::clear_open_handles`] so Windows immediately closes cached OS file
+/// descriptors on the USB drive.
+pub type NfsExportStateMap =
+    Arc<StdMutex<HashMap<String, (StorageExportRoot, Arc<NfsExportState>)>>>;
+
+fn evict_nfs_export_state(nfs_exports: &NfsExportStateMap, busid: &str) {
+    let removed = {
+        let mut guard = nfs_exports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(busid)
+    };
+    if let Some((_, state)) = removed {
+        state.clear_open_handles();
+    }
+}
+
+fn evict_nfs_export_state_if_root_changed(
+    nfs_exports: &NfsExportStateMap,
+    busid: &str,
+    new_root: &StorageExportRoot,
+) {
+    let removed = {
+        let mut guard = nfs_exports
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root_changed = guard
+            .get(busid)
+            .is_some_and(|(cached_root, _)| cached_root != new_root);
+        if root_changed {
+            guard.remove(busid)
+        } else {
+            None
+        }
+    };
+    if let Some((_, state)) = removed {
+        state.clear_open_handles();
+    }
+}
 
 /// Pluggable host-side resolver mapping a shared USB Mass Storage device to its OS-mounted
 /// filesystem volume(s) for [`FastPathKind::Storage`] WebDAV export.
@@ -209,8 +258,9 @@ impl StorageVolumeResolver for SysStorageVolumeResolver {
 
 /// Host-side [`DataSessionHandler`] that serves authenticated `:32400` streams via:
 /// - [`tailcable_usbip::UsbIpServerSession`] (standard USB/IP v1.1.1 when `fast_path == None`),
-/// - pure-Rust zero-VM USB-ADB ↔ TCP-ADB bridge (`FastPathKind::Adb`), or
-/// - pure-Rust RFC 4918 streaming WebDAV server (`FastPathKind::Storage`, concurrent HTTP/1.1).
+/// - pure-Rust zero-VM USB-ADB ↔ TCP-ADB bridge (`FastPathKind::Adb`),
+/// - pure-Rust RFC 4918 streaming WebDAV server (`FastPathKind::Storage`, concurrent HTTP/1.1), or
+/// - pure-Rust pipelined ONC-RPC MOUNTv3 + NFSv3 server (`FastPathKind::StorageNfs`).
 ///
 /// Security invariant: each session is strictly scoped to the single `ctx.busid`
 /// authorized by the consumed one-time `session_token`, preventing a peer leased on
@@ -221,6 +271,7 @@ pub struct UsbIpDataHandler {
     adb_slots: StdMutex<HashMap<String, Arc<AdbBusSlot>>>,
     enumerated_devices: EnumeratedDeviceMap,
     storage_exports: StorageExportMap,
+    nfs_exports: NfsExportStateMap,
     storage_resolve_locks: StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     storage_resolver: Arc<dyn StorageVolumeResolver>,
     webdav_locks: StdMutex<HashMap<String, Arc<WebDavLockTable>>>,
@@ -270,16 +321,111 @@ impl UsbIpDataHandler {
         storage_exports: StorageExportMap,
         storage_resolver: Arc<dyn StorageVolumeResolver>,
     ) -> Arc<Self> {
+        Self::with_storage_and_nfs_cache(
+            registry,
+            adb_factory,
+            enumerated_devices,
+            storage_exports,
+            Arc::new(StdMutex::new(HashMap::new())),
+            storage_resolver,
+        )
+    }
+
+    /// Creates a new `UsbIpDataHandler` sharing both [`StorageExportMap`] and
+    /// [`NfsExportStateMap`] caches with [`HostHotplugBridge`].
+    pub fn with_storage_and_nfs_cache(
+        registry: Arc<DeviceRegistry>,
+        adb_factory: Arc<dyn AdbTransportFactory>,
+        enumerated_devices: EnumeratedDeviceMap,
+        storage_exports: StorageExportMap,
+        nfs_exports: NfsExportStateMap,
+        storage_resolver: Arc<dyn StorageVolumeResolver>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             registry,
             adb_factory,
             adb_slots: StdMutex::new(HashMap::new()),
             enumerated_devices,
             storage_exports,
+            nfs_exports,
             storage_resolve_locks: StdMutex::new(HashMap::new()),
             storage_resolver,
             webdav_locks: StdMutex::new(HashMap::new()),
         })
+    }
+
+    /// Returns the shared [`NfsExportStateMap`] used by [`FastPathKind::StorageNfs`] sessions.
+    pub fn nfs_exports(&self) -> NfsExportStateMap {
+        Arc::clone(&self.nfs_exports)
+    }
+
+    fn get_or_create_nfs_state(
+        &self,
+        busid: &str,
+        export_root: &StorageExportRoot,
+    ) -> Result<Arc<NfsExportState>> {
+        {
+            let guard = self
+                .nfs_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_root, state)) = guard.get(busid) {
+                if cached_root == export_root {
+                    return Ok(Arc::clone(state));
+                }
+            }
+        }
+
+        let created = Arc::new(NfsExportState::new(
+            export_root.clone().into(),
+            NfsServerConfig::default(),
+        )?);
+
+        let still_present = {
+            let guard = self
+                .enumerated_devices
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.contains_key(busid)
+        };
+        if !still_present {
+            return Ok(created);
+        }
+
+        let mut evicted_old: Option<Arc<NfsExportState>> = None;
+        let state = {
+            let mut guard = self
+                .nfs_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((cached_root, existing)) = guard.get(busid) {
+                if cached_root == export_root {
+                    // Concurrent MOUNTv3 / NFSv3 connections raced on cold start; share the
+                    // winning state so both TCP streams observe the exact same `session_gen`.
+                    Arc::clone(existing)
+                } else {
+                    evicted_old = guard
+                        .insert(
+                            busid.to_string(),
+                            (export_root.clone(), Arc::clone(&created)),
+                        )
+                        .map(|(_, old)| old);
+                    created
+                }
+            } else {
+                guard.insert(
+                    busid.to_string(),
+                    (export_root.clone(), Arc::clone(&created)),
+                );
+                created
+            }
+        };
+
+        if let Some(old) = evicted_old {
+            old.clear_open_handles();
+        }
+
+        Ok(state)
     }
 
     /// Returns the underlying shared [`DeviceRegistry`].
@@ -348,11 +494,14 @@ impl UsbIpDataHandler {
                 return Ok(cached);
             }
             // Stale entry whose path disappeared: evict before re-resolving.
-            let mut guard = self
-                .storage_exports
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(busid);
+            {
+                let mut guard = self
+                    .storage_exports
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(busid);
+            }
+            evict_nfs_export_state(&self.nfs_exports, busid);
         }
 
         let resolved = self.storage_resolver.resolve_volumes(dev).await?;
@@ -477,6 +626,34 @@ impl DataSessionHandler for UsbIpDataHandler {
                     "serving Storage Fast-Path WebDAV stream"
                 );
                 serve_webdav_stream(export_root, locks, stream, CancellationToken::new()).await
+            }
+            Some(FastPathKind::StorageNfs) => {
+                // Storage NFSv3 Fast-Path shares one `Arc<NfsExportState>` per authorized
+                // `ctx.busid` across concurrent MOUNTv3 + NFSv3 TCP streams so file handles
+                // and `session_gen` remain coherent while respecting strict single-busid scoping.
+                let dev = {
+                    let guard = self
+                        .enumerated_devices
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.get(&ctx.busid).cloned()
+                }
+                .ok_or_else(|| {
+                    DaemonError::UsbIp(format!(
+                        "no enumerated USB storage device metadata found for authorized busid '{}'",
+                        ctx.busid
+                    ))
+                })?;
+
+                let export_root = self.resolve_or_get_storage_export(&ctx.busid, &dev).await?;
+                let nfs_state = self.get_or_create_nfs_state(&ctx.busid, &export_root)?;
+                debug!(
+                    peer = %ctx.peer.hostname,
+                    busid = %ctx.busid,
+                    volume = %nfs_state.display_name(),
+                    "serving Storage Fast-Path NFSv3 stream"
+                );
+                serve_nfs_stream(nfs_state, stream, CancellationToken::new()).await
             }
             Some(other) => Err(DaemonError::UsbIp(format!(
                 "fast-path {:?} stream dispatched to USB/IP handler for busid '{}'",
@@ -611,6 +788,7 @@ pub struct HostHotplugBridge {
     backend_factory: Arc<dyn HostDeviceBackendFactory>,
     enumerated_devices: EnumeratedDeviceMap,
     storage_exports: StorageExportMap,
+    nfs_exports: NfsExportStateMap,
     storage_resolver: Arc<dyn StorageVolumeResolver>,
     prefer_host_storage_fastpath: bool,
 }
@@ -652,6 +830,7 @@ impl HostHotplugBridge {
             backend_factory,
             enumerated_devices,
             storage_exports: Arc::new(StdMutex::new(HashMap::new())),
+            nfs_exports: Arc::new(StdMutex::new(HashMap::new())),
             storage_resolver,
             prefer_host_storage_fastpath,
         })
@@ -671,6 +850,12 @@ impl HostHotplugBridge {
     /// Returns the shared `busid -> StorageExportRoot` cache populated on capture.
     pub fn storage_exports(&self) -> StorageExportMap {
         Arc::clone(&self.storage_exports)
+    }
+
+    /// Returns the shared `busid -> (StorageExportRoot, Arc<NfsExportState>)` cache evicted on
+    /// hotplug disconnect or unshare so Windows immediately releases open file handles.
+    pub fn nfs_exports(&self) -> NfsExportStateMap {
+        Arc::clone(&self.nfs_exports)
     }
 
     /// Enumerates locally connected physical USB devices with resolved USB2/USB3 companion ports
@@ -821,6 +1006,7 @@ impl HostHotplugBridge {
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard.remove(&dev.busid);
                     }
+                    evict_nfs_export_state(&self.nfs_exports, &dev.busid);
                     let notes = self.leases.on_device_departed(
                         &dev.bus_id,
                         &dev.port_chain,
@@ -846,11 +1032,14 @@ impl HostHotplugBridge {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove(busid);
         }
-        let mut guard = self
-            .storage_exports
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(busid);
+        {
+            let mut guard = self
+                .storage_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(busid);
+        }
+        evict_nfs_export_state(&self.nfs_exports, busid);
     }
 
     /// Starts watching live OS USB hotplug events in a background task.
@@ -936,7 +1125,12 @@ impl HostHotplugBridge {
                 Ok(export_root) => {
                     let volume_name = export_root.display_name().to_string();
                     // Cache the resolved StorageExportRoot BEFORE notifying leases so every
-                    // incoming WebDAV TCP connection serves in < 1ms without re-running OS probes.
+                    // incoming WebDAV / NFSv3 TCP connection serves in < 1ms without re-running OS probes.
+                    evict_nfs_export_state_if_root_changed(
+                        &self.nfs_exports,
+                        &dev.busid,
+                        &export_root,
+                    );
                     {
                         let mut guard = self
                             .storage_exports
@@ -992,6 +1186,7 @@ impl HostHotplugBridge {
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard.remove(&dev.busid);
                     }
+                    evict_nfs_export_state(&self.nfs_exports, &dev.busid);
                     // If the user explicitly unmounted the drive (or volume resolution failed),
                     // try raw USB open as fallback; if raw open also fails, surface the clear
                     // volume-resolution guidance.
@@ -1022,6 +1217,7 @@ impl HostHotplugBridge {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove(&dev.busid);
         }
+        evict_nfs_export_state(&self.nfs_exports, &dev.busid);
         let backend = self.backend_factory.open_device(dev).await?;
         // Register in DeviceRegistry BEFORE emitting SlotDeviceReady so an immediate
         // client OP_REQ_IMPORT after receiving the event never races with registration.
@@ -1117,10 +1313,15 @@ pub struct StickyAttachOptions {
     /// (macOS Host A advertises `preferred_fast_path: Some(FastPathKind::Storage)` automatically,
     /// so Windows/Linux hosts keep full raw USB/IP block passthrough when this is `false`.)
     pub prefer_storage_fastpath: bool,
-    /// When attaching via [`FastPathKind::Storage`], automatically mount the local loopback WebDAV
-    /// endpoint into the client OS (`~/TailCable/Drives/<vol>` on macOS, drive letter on Windows,
-    /// `gio mount` on Linux) and unmount cleanly on detach/shutdown.
+    /// When attaching via [`FastPathKind::Storage`] or [`FastPathKind::StorageNfs`], automatically
+    /// mount the local loopback endpoint into the client OS (`~/TailCable/Drives/<vol>` via kernel
+    /// NFSv3 on macOS, WebDAV drive letter on Windows, `gio mount` on Linux) and unmount cleanly
+    /// on detach/shutdown.
     pub auto_mount_storage: bool,
+    /// Override whether client storage attachments select [`FastPathKind::StorageNfs`] (`Some(true)`)
+    /// or WebDAV [`FastPathKind::Storage`] (`Some(false)`). Defaults to `None`, which resolves to
+    /// `cfg!(target_os = "macos")` (NFSv3 on macOS, WebDAV on Windows/Linux).
+    pub prefer_storage_nfs: Option<bool>,
 }
 
 /// Default TCP port for the local ADB SmartSocket server (`127.0.0.1:5037`).
@@ -1421,15 +1622,17 @@ impl Drop for AdbFastPathBridgeHandle {
     }
 }
 
-/// Handle to a persistent loopback WebDAV TCP bridge (`127.0.0.1:18555..18575`) forwarding
-/// concurrent local OS WebDAV connections (`mount_webdav` / Windows WebClient / `gio`) over
-/// TailCable's encrypted `:32400` Data Plane via [`FastPathKind::Storage`].
+/// Handle to a persistent dual-stack loopback TCP bridge (`127.0.0.1:18555..18575` plus
+/// best-effort `[::1]` on the same port) forwarding concurrent local OS storage connections
+/// (`mount_nfs` / `mount_webdav` / Windows WebClient / `gio`) over TailCable's encrypted `:32400`
+/// Data Plane via [`FastPathKind::StorageNfs`] or [`FastPathKind::Storage`].
 struct StorageFastPathBridgeHandle {
     local_addr: SocketAddr,
     webdav_url: String,
     volume_name: String,
     mount_path: Option<PathBuf>,
     auto_mounted: bool,
+    client: Arc<ControlClient>,
     shutdown: CancellationToken,
     task: Option<JoinHandle<()>>,
 }
@@ -1460,20 +1663,42 @@ impl StorageFastPathBridgeHandle {
         peer_addr: String,
         slot_id: String,
         busid: String,
+        kind: FastPathKind,
         initial_grant: FastPathGrant,
         preferred_volume_name: Option<String>,
         auto_mount_storage: bool,
     ) -> Result<Self> {
-        let listener =
-            bind_loopback_port_range(STORAGE_FASTPATH_PORT_START, STORAGE_FASTPATH_PORT_END)?;
-        let local_addr = listener.local_addr()?;
-        let webdav_url = format!("http://{local_addr}/");
+        let (v4_listener, v6_listener) = bind_storage_loopback_listeners(
+            STORAGE_FASTPATH_PORT_START,
+            STORAGE_FASTPATH_PORT_END,
+        )?;
+        let local_addr = v4_listener.local_addr()?;
         let volume_name = initial_grant
             .volume_name
             .clone()
             .or(preferred_volume_name)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("USB-{slot_id}"));
+        let default_endpoint_url = match kind {
+            FastPathKind::StorageNfs => {
+                let export_seg = sanitize_nfs_export_segment(&volume_name);
+                if cfg!(target_os = "macos") {
+                    format!(
+                        "nfs://TailCable.localhost:{}/{export_seg}",
+                        local_addr.port()
+                    )
+                } else {
+                    format!("nfs://127.0.0.1:{}/{export_seg}", local_addr.port())
+                }
+            }
+            _ => {
+                if cfg!(target_os = "macos") && auto_mount_storage {
+                    format!("http://TailCable.localhost:{}/", local_addr.port())
+                } else {
+                    format!("http://{local_addr}/")
+                }
+            }
+        };
 
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
@@ -1481,12 +1706,14 @@ impl StorageFastPathBridgeHandle {
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_STORAGE_CONNS));
 
         let slot_for_loop = slot_id.clone();
+        let loop_client = Arc::clone(&client);
         let task = tokio::spawn(async move {
             loop {
                 let accepted = tokio::select! {
                     biased;
                     _ = task_shutdown.cancelled() => break,
-                    res = listener.accept() => res,
+                    res = v4_listener.accept() => res,
+                    res = accept_v6_optional(v6_listener.as_ref()) => res,
                 };
 
                 let (mut local_stream, remote_client) = match accepted {
@@ -1495,7 +1722,7 @@ impl StorageFastPathBridgeHandle {
                         if task_shutdown.is_cancelled() {
                             break;
                         }
-                        warn!(error = %err, "Storage Fast-Path WebDAV TCP accept failed");
+                        warn!(error = %err, kind = ?kind, "Storage Fast-Path TCP accept failed");
                         continue;
                     }
                 };
@@ -1506,7 +1733,7 @@ impl StorageFastPathBridgeHandle {
                 };
 
                 let conn_transport = Arc::clone(&transport);
-                let conn_client = Arc::clone(&client);
+                let conn_client = Arc::clone(&loop_client);
                 let conn_cached = Arc::clone(&cached_grant);
                 let conn_peer = peer_addr.clone();
                 let conn_slot = slot_for_loop.clone();
@@ -1515,6 +1742,11 @@ impl StorageFastPathBridgeHandle {
 
                 tokio::spawn(async move {
                     let _permit = permit;
+                    if conn_client.is_closed() {
+                        close_storage_client_on_upstream_error(&mut local_stream, kind).await;
+                        return;
+                    }
+
                     let cached = {
                         let mut guard = conn_cached
                             .lock()
@@ -1532,12 +1764,12 @@ impl StorageFastPathBridgeHandle {
                             tokio::select! {
                                 biased;
                                 _ = conn_cancel.cancelled() => {
-                                    send_storage_503_and_close(&mut local_stream).await;
+                                    close_storage_client_on_upstream_error(&mut local_stream, kind).await;
                                     return;
                                 }
                                 timed = tokio::time::timeout(
                                     STORAGE_UPSTREAM_TIMEOUT,
-                                    conn_client.request_fast_path(&conn_slot, FastPathKind::Storage),
+                                    conn_client.request_fast_path(&conn_slot, kind),
                                 ) => {
                                     match timed {
                                         Ok(res) => res,
@@ -1556,10 +1788,11 @@ impl StorageFastPathBridgeHandle {
                         Err(err) => {
                             warn!(
                                 slot_id = %conn_slot,
+                                kind = ?kind,
                                 error = %err,
-                                "failed to mint Storage Fast-Path session token for WebDAV connection"
+                                "failed to mint Storage Fast-Path session token for connection"
                             );
-                            send_storage_503_and_close(&mut local_stream).await;
+                            close_storage_client_on_upstream_error(&mut local_stream, kind).await;
                             return;
                         }
                     };
@@ -1567,7 +1800,7 @@ impl StorageFastPathBridgeHandle {
                     let mut mesh_stream = match tokio::select! {
                         biased;
                         _ = conn_cancel.cancelled() => {
-                            send_storage_503_and_close(&mut local_stream).await;
+                            close_storage_client_on_upstream_error(&mut local_stream, kind).await;
                             return;
                         }
                         timed = tokio::time::timeout(
@@ -1588,10 +1821,11 @@ impl StorageFastPathBridgeHandle {
                             warn!(
                                 peer = %conn_peer,
                                 port = grant.data_port,
+                                kind = ?kind,
                                 error = %err,
                                 "failed to dial Host Data Plane for Storage Fast-Path connection"
                             );
-                            send_storage_503_and_close(&mut local_stream).await;
+                            close_storage_client_on_upstream_error(&mut local_stream, kind).await;
                             return;
                         }
                     };
@@ -1599,12 +1833,12 @@ impl StorageFastPathBridgeHandle {
                     let hs = DataStreamHandshake::new_fast_path(
                         grant.session_token,
                         conn_busid.clone(),
-                        FastPathKind::Storage,
+                        kind,
                     );
                     let hs_res = tokio::select! {
                         biased;
                         _ = conn_cancel.cancelled() => {
-                            send_storage_503_and_close(&mut local_stream).await;
+                            close_storage_client_on_upstream_error(&mut local_stream, kind).await;
                             return;
                         }
                         timed = tokio::time::timeout(
@@ -1622,14 +1856,15 @@ impl StorageFastPathBridgeHandle {
                     if let Err(err) = hs_res {
                         warn!(
                             busid = %conn_busid,
+                            kind = ?kind,
                             error = %err,
                             "failed to write Storage Fast-Path handshake"
                         );
-                        send_storage_503_and_close(&mut local_stream).await;
+                        close_storage_client_on_upstream_error(&mut local_stream, kind).await;
                         return;
                     }
 
-                    trace_storage_conn(remote_client, &conn_busid);
+                    trace_storage_conn(remote_client, &conn_busid, kind);
                     let res = tokio::select! {
                         biased;
                         _ = conn_cancel.cancelled() => Ok((0u64, 0u64)),
@@ -1639,8 +1874,9 @@ impl StorageFastPathBridgeHandle {
                         debug!(
                             %remote_client,
                             busid = %conn_busid,
+                            kind = ?kind,
                             error = %err,
-                            "Storage Fast-Path WebDAV connection ended"
+                            "Storage Fast-Path connection ended"
                         );
                     }
                 });
@@ -1649,22 +1885,29 @@ impl StorageFastPathBridgeHandle {
 
         let (mount_path, auto_mounted, final_volume_name, final_webdav_url) = if auto_mount_storage
         {
-            let mount_info = mount_webdav_volume(&webdav_url, &volume_name, &slot_id).await;
+            let mount_info = match kind {
+                FastPathKind::StorageNfs => {
+                    mount_nfs_volume(local_addr.port(), &volume_name, &slot_id).await
+                }
+                _ => mount_webdav_volume(&default_endpoint_url, &volume_name, &slot_id).await,
+            };
             if mount_info.auto_mounted {
                 info!(
                     slot_id = %slot_id,
+                    kind = ?kind,
                     volume = %mount_info.volume_name,
                     mount_path = ?mount_info.mount_path,
-                    webdav_url = %mount_info.webdav_url,
+                    endpoint_url = %mount_info.webdav_url,
                     "auto-mounted remote USB storage via File-Level Fast-Path"
                 );
             } else {
                 info!(
                     slot_id = %slot_id,
+                    kind = ?kind,
                     volume = %mount_info.volume_name,
-                    webdav_url = %mount_info.webdav_url,
+                    endpoint_url = %mount_info.webdav_url,
                     note = ?mount_info.note,
-                    "Storage Fast-Path WebDAV bridge active (OS auto-mount unavailable)"
+                    "Storage Fast-Path bridge active (OS auto-mount unavailable)"
                 );
             }
             (
@@ -1674,7 +1917,7 @@ impl StorageFastPathBridgeHandle {
                 mount_info.webdav_url,
             )
         } else {
-            (None, false, volume_name, webdav_url)
+            (None, false, volume_name, default_endpoint_url)
         };
 
         Ok(Self {
@@ -1683,30 +1926,55 @@ impl StorageFastPathBridgeHandle {
             volume_name: final_volume_name,
             mount_path,
             auto_mounted,
+            client,
             shutdown,
             task: Some(task),
         })
     }
 
     async fn shutdown(mut self) {
-        // CRITICAL ORDER: unmount the OS WebDAV mountpoint BEFORE cancelling/stopping the local
-        // TCP listener so macOS `umount` / Windows `net use /delete` / Linux `gio mount -u`
-        // flushes cleanly without hanging on a dead server!
         let mount_path = self.mount_path.take();
-        if self.auto_mounted || mount_path.is_some() {
-            let target = mount_path.as_deref().unwrap_or(std::path::Path::new(""));
-            if let Err(err) = unmount_webdav_volume(target, &self.webdav_url).await {
-                warn!(
-                    mount_path = %target.display(),
-                    webdav_url = %self.webdav_url,
-                    error = %err,
-                    "failed to unmount WebDAV volume during Storage Fast-Path shutdown"
-                );
+        let needs_unmount = self.auto_mounted || mount_path.is_some();
+
+        // If Host A's Control Plane already dropped, stop the local loopback bridge FIRST so
+        // any stalled NFSv3/WebDAV socket receives immediate EOF before `unmount_storage_volume`
+        // runs (`umount` -> `umount -f`). During a normal live Detach, unmount FIRST while the
+        // bridge is still serving so the OS flushes dirty writes (`COMMIT`) and sends `UMNT`
+        // cleanly with zero data loss.
+        if self.client.is_closed() {
+            self.shutdown.cancel();
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
             }
-        }
-        self.shutdown.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+            if needs_unmount {
+                let target = mount_path.as_deref().unwrap_or(std::path::Path::new(""));
+                if let Err(err) =
+                    unmount_storage_volume_with_force(target, &self.webdav_url, true).await
+                {
+                    warn!(
+                        mount_path = %target.display(),
+                        endpoint_url = %self.webdav_url,
+                        error = %err,
+                        "failed to force-unmount storage volume during dead-host fast-path shutdown"
+                    );
+                }
+            }
+        } else {
+            if needs_unmount {
+                let target = mount_path.as_deref().unwrap_or(std::path::Path::new(""));
+                if let Err(err) = unmount_storage_volume(target, &self.webdav_url).await {
+                    warn!(
+                        mount_path = %target.display(),
+                        endpoint_url = %self.webdav_url,
+                        error = %err,
+                        "failed to unmount storage volume during fast-path shutdown"
+                    );
+                }
+            }
+            self.shutdown.cancel();
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
         }
     }
 }
@@ -1733,8 +2001,25 @@ async fn send_storage_503_and_close(stream: &mut TcpStream) {
     let _ = tokio::time::timeout(Duration::from_millis(200), stream.shutdown()).await;
 }
 
-fn trace_storage_conn(remote_client: SocketAddr, busid: &str) {
-    debug!(%remote_client, %busid, "bridging local WebDAV client over Storage Fast-Path");
+async fn close_storage_client_on_upstream_error(stream: &mut TcpStream, kind: FastPathKind) {
+    if kind == FastPathKind::Storage {
+        send_storage_503_and_close(stream).await;
+    } else {
+        // Binary ONC-RPC / NFSv3 stream: never write HTTP text into the socket; close cleanly
+        // so macOS kernel `mount_nfs` fails the in-flight RPC immediately.
+        let _ = tokio::time::timeout(Duration::from_millis(200), stream.shutdown()).await;
+    }
+}
+
+async fn accept_v6_optional(v6: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match v6 {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn trace_storage_conn(remote_client: SocketAddr, busid: &str, kind: FastPathKind) {
+    debug!(%remote_client, %busid, ?kind, "bridging local storage client over Fast-Path");
 }
 
 enum ActiveClientTransport {
@@ -1850,12 +2135,16 @@ impl StickyAttachSupervisor {
             .await
             .unwrap_or_else(|| client.subscribe_events());
 
+        let prefer_storage_nfs = options
+            .prefer_storage_nfs
+            .unwrap_or(cfg!(target_os = "macos"));
         let caps = ClientCapabilities {
             platform: std::env::consts::OS.to_string(),
             supports_usbip: true,
             supports_fastpath_serial: cfg!(target_os = "macos"),
             supports_fastpath_adb: options.prefer_adb_fastpath || cfg!(target_os = "macos"),
             supports_fastpath_storage: true,
+            supports_fastpath_storage_nfs: prefer_storage_nfs,
             sticky_reenumeration: cfg.sticky,
         };
 
@@ -2256,19 +2545,28 @@ async fn attach_device_for_mode(
         device.inferred_mode,
         InferredDeviceMode::MassStorage | InferredDeviceMode::Uf2MassStorage
     );
-    let use_storage_fastpath = preferred_fast_path == Some(FastPathKind::Storage)
-        || (options.prefer_storage_fastpath && is_mass_storage);
+    let use_storage_fastpath = matches!(
+        preferred_fast_path,
+        Some(FastPathKind::Storage | FastPathKind::StorageNfs)
+    ) || (options.prefer_storage_fastpath && is_mass_storage);
 
     if use_storage_fastpath {
-        let initial_grant = client
-            .request_fast_path(&cfg.slot_id, FastPathKind::Storage)
-            .await?;
+        let storage_kind = if options
+            .prefer_storage_nfs
+            .unwrap_or(cfg!(target_os = "macos"))
+        {
+            FastPathKind::StorageNfs
+        } else {
+            FastPathKind::Storage
+        };
+        let initial_grant = client.request_fast_path(&cfg.slot_id, storage_kind).await?;
         let bridge = StorageFastPathBridgeHandle::start(
             Arc::clone(transport),
             Arc::clone(client),
             cfg.peer_addr.clone(),
             cfg.slot_id.clone(),
             busid.to_string(),
+            storage_kind,
             initial_grant,
             storage_volume_name,
             options.auto_mount_storage,
@@ -2281,6 +2579,7 @@ async fn attach_device_for_mode(
         info!(
             slot_id = %cfg.slot_id,
             busid = %busid,
+            kind = ?storage_kind,
             %local_addr,
             volume = ?volume_name,
             mount_path = ?mount_path,
@@ -2290,7 +2589,7 @@ async fn attach_device_for_mode(
             transport: ActiveClientTransport::StorageFastPath { bridge },
             local_addr,
             vhci_handle: None,
-            fast_path: Some(FastPathKind::Storage),
+            fast_path: Some(storage_kind),
             mount_path,
             volume_name,
             webdav_url,
@@ -2426,13 +2725,68 @@ fn bind_loopback_port_range(start_port: u16, end_port: u16) -> Result<TcpListene
 fn bind_loopback_tcp_port(port: u16) -> std::io::Result<TcpListener> {
     let socket = TcpSocket::new_v4()?;
     if let Err(err) = socket.set_recv_buffer_size(LOOPBACK_SOCKET_BUF_BYTES) {
-        debug!(error = %err, "unable to tune ADB fast-path SO_RCVBUF");
+        debug!(error = %err, "unable to tune fast-path SO_RCVBUF");
     }
     if let Err(err) = socket.set_send_buffer_size(LOOPBACK_SOCKET_BUF_BYTES) {
-        debug!(error = %err, "unable to tune ADB fast-path SO_SNDBUF");
+        debug!(error = %err, "unable to tune fast-path SO_SNDBUF");
     }
     socket.bind(SocketAddr::from(([127, 0, 0, 1], port)))?;
     socket.listen(16)
+}
+
+fn bind_loopback_v6_tcp_port(port: u16) -> std::io::Result<TcpListener> {
+    let socket = TcpSocket::new_v6()?;
+    if let Err(err) = socket.set_recv_buffer_size(LOOPBACK_SOCKET_BUF_BYTES) {
+        debug!(error = %err, "unable to tune IPv6 storage fast-path SO_RCVBUF");
+    }
+    if let Err(err) = socket.set_send_buffer_size(LOOPBACK_SOCKET_BUF_BYTES) {
+        debug!(error = %err, "unable to tune IPv6 storage fast-path SO_SNDBUF");
+    }
+    socket.bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))?;
+    socket.listen(16)
+}
+
+fn bind_storage_loopback_listeners(
+    start_port: u16,
+    end_port: u16,
+) -> Result<(TcpListener, Option<TcpListener>)> {
+    for port in start_port..=end_port {
+        let v4 = match bind_loopback_tcp_port(port) {
+            Ok(l) => l,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        match bind_loopback_v6_tcp_port(port) {
+            Ok(v6) => return Ok((v4, Some(v6))),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                // Another process holds `[::1]:port`; try the next port so both IPv4 and IPv6
+                // `TailCable.localhost` lookups connect to our dual-stack bridge on first SYN.
+                drop(v4);
+                continue;
+            }
+            Err(err) => {
+                debug!(port, error = %err, "IPv6 loopback bind skipped for Storage Fast-Path");
+                return Ok((v4, None));
+            }
+        }
+    }
+    let v4 = bind_loopback_tcp_port(0)?;
+    let port = v4.local_addr()?.port();
+    let v6 = match bind_loopback_v6_tcp_port(port) {
+        Ok(l) => Some(l),
+        Err(err) => {
+            debug!(port, error = %err, "ephemeral IPv6 loopback bind skipped for Storage Fast-Path");
+            None
+        }
+    };
+    Ok((v4, v6))
 }
 
 /// Locates a local `adb` CLI binary across `PATH`, Homebrew, and standard Android SDK paths.

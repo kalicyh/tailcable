@@ -249,7 +249,13 @@ mod tests {
         };
         let slot_line = format_shared_slot_line(&slot);
         assert!(slot_line.contains("[MassStorage]"));
-        assert!(slot_line.contains("[Storage Fast-Path: Ventoy]"));
+        assert!(slot_line.contains("[Storage Fast-Path: Ventoy] [WebDAV]"));
+
+        let mut nfs_slot = slot.clone();
+        nfs_slot.preferred_fast_path = Some(FastPathKind::StorageNfs);
+        nfs_slot.storage_volume_name = Some("Drive E".to_string());
+        let nfs_slot_line = format_shared_slot_line(&nfs_slot);
+        assert!(nfs_slot_line.contains("[Storage Fast-Path: Drive E] [NFSv3]"));
 
         let storage_att = LocalAttachmentInfo {
             attachment_id: "mac-host/01-2".to_string(),
@@ -264,12 +270,36 @@ mod tests {
             fast_path: Some(FastPathKind::Storage),
             mount_path: Some("/Users/dev/TailCable/Drives/Ventoy".to_string()),
             volume_name: Some("Ventoy".to_string()),
-            webdav_url: Some("http://127.0.0.1:18555/".to_string()),
+            webdav_url: Some("http://TailCable.localhost:18555/".to_string()),
         };
         let storage_out = format_attachment_lines(&storage_att);
         assert!(storage_out.contains("fast_path=storage"));
-        assert!(storage_out.contains("Mounted   : /Users/dev/TailCable/Drives/Ventoy (Ventoy)"));
-        assert!(storage_out.contains("WebDAV    : http://127.0.0.1:18555/"));
+        assert!(
+            storage_out.contains("Mounted   : /Users/dev/TailCable/Drives/Ventoy (Ventoy, WebDAV)")
+        );
+        assert!(storage_out.contains("WebDAV    : http://TailCable.localhost:18555/"));
+
+        let nfs_att = LocalAttachmentInfo {
+            attachment_id: "win-host/3635-13.1".to_string(),
+            peer_addr: "win-host".to_string(),
+            slot_id: "3635-13.1".to_string(),
+            lease_id: "lease-nfs".to_string(),
+            sticky: true,
+            busid: Some("3635-13.1".to_string()),
+            local_bridge_addr: Some("127.0.0.1:18555".parse().unwrap()),
+            state: SlotState::Attached,
+            link_warning: None,
+            fast_path: Some(FastPathKind::StorageNfs),
+            mount_path: Some("/Users/dev/TailCable/Drives/Drive E".to_string()),
+            volume_name: Some("Drive E".to_string()),
+            webdav_url: Some("nfs://TailCable.localhost:18555/Drive_E".to_string()),
+        };
+        let nfs_out = format_attachment_lines(&nfs_att);
+        assert!(nfs_out.contains("fast_path=storage_nfs"));
+        assert!(
+            nfs_out.contains("Mounted   : /Users/dev/TailCable/Drives/Drive E (Drive E, NFSv3)")
+        );
+        assert!(nfs_out.contains("NFSv3     : nfs://TailCable.localhost:18555/Drive_E"));
 
         let adb_att = LocalAttachmentInfo {
             attachment_id: "mac-host/01-1".to_string(),

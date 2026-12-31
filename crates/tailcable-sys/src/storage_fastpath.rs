@@ -172,16 +172,127 @@ fn is_windows_reserved_name(name: &str) -> bool {
     )
 }
 
-fn validate_webdav_url(url: &str) -> Result<String> {
+/// Sanitizes a volume label into a clean, whitespace-free, single-segment ASCII
+/// NFSv3 export name (`[A-Za-z0-9_-]+`, max 48 chars, fallback `"TailCable"`).
+///
+/// Ensures `mount_nfs` remote specs (`TailCable.localhost:/<seg>`) never contain
+/// spaces, slashes, or escaping quirks while the local mountpoint folder still
+/// preserves the full Unicode display name (`~/TailCable/Drives/Drive E`).
+pub fn sanitize_nfs_export_segment(volume_name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+    for ch in volume_name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_sep = false;
+        } else if (ch == '-' || ch == '_') && !out.is_empty() && !prev_sep {
+            out.push(ch);
+            prev_sep = true;
+        } else if !out.is_empty() && !prev_sep {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches(['_', '-']);
+    let bounded: String = trimmed.chars().take(48).collect();
+    let bounded = bounded.trim_matches(['_', '-']);
+    if bounded.is_empty() {
+        "TailCable".to_string()
+    } else {
+        bounded.to_string()
+    }
+}
+
+/// Builds the macOS `/sbin/mount_nfs -o ...` option string for TailCable's
+/// local loopback NFSv3 bridge on `port`.
+pub fn build_macos_mount_nfs_options(port: u16) -> String {
+    format!(
+        "vers=3,tcp,port={port},mountport={port},locallocks,soft,intr,timeo=15,retrans=2,deadtimeout=10,rsize=131072,wsize=131072,nfc"
+    )
+}
+
+/// Returns `true` if `mount_nfs` output indicates a hostname resolution error
+/// for `TailCable.localhost` so the caller can automatically retry `127.0.0.1`.
+pub fn is_macos_nfs_host_lookup_error(stderr: &str, stdout: &str) -> bool {
+    let combined = format!("{stderr} {stdout}").to_ascii_lowercase();
+    [
+        "nodename",
+        "not known",
+        "lookup",
+        "resolve",
+        "unknown host",
+        "servname",
+    ]
+    .iter()
+    .any(|needle| combined.contains(needle))
+}
+
+/// Validates a local WebDAV bridge URL (`http://` or `https://`), strictly
+/// restricting the host to loopback (`127.0.0.1`, `[::1]`, `localhost`, or
+/// `TailCable.localhost`, case-insensitive) and rejecting userinfo (`@`),
+/// whitespace, control characters, or non-numeric/zero ports.
+pub fn validate_webdav_url(url: &str) -> Result<String> {
     let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-        || !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-    {
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(SysError::InvalidArgument(format!(
             "invalid WebDAV URL: {url:?}"
         )));
     }
+    let after_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .ok_or_else(|| SysError::InvalidArgument(format!("invalid WebDAV URL: {url:?}")))?;
+
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(SysError::InvalidArgument(format!(
+            "invalid WebDAV URL authority: {url:?}"
+        )));
+    }
+
+    let (host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return Err(SysError::InvalidArgument(format!(
+                "malformed IPv6 host in WebDAV URL: {url:?}"
+            )));
+        };
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return Err(SysError::InvalidArgument(format!(
+                "malformed port in WebDAV URL: {url:?}"
+            )));
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_string(), Some(p))
+    } else {
+        (authority.to_string(), None)
+    };
+
+    if let Some(p) = port_opt {
+        let port_num: u16 = p.parse().map_err(|_| {
+            SysError::InvalidArgument(format!("invalid port in WebDAV URL: {url:?}"))
+        })?;
+        if port_num == 0 {
+            return Err(SysError::InvalidArgument(format!(
+                "port must be non-zero in WebDAV URL: {url:?}"
+            )));
+        }
+    }
+
+    let host_allowed = host == "127.0.0.1"
+        || host == "[::1]"
+        || host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("tailcable.localhost");
+    if !host_allowed {
+        return Err(SysError::InvalidArgument(format!(
+            "WebDAV URL host `{host}` is not an allowed loopback host (127.0.0.1, [::1], localhost, TailCable.localhost)"
+        )));
+    }
+
     Ok(trimmed.to_string())
 }
 
@@ -1727,29 +1838,91 @@ pub async fn mount_webdav_volume(
     }
 }
 
-/// Safely unmounts a previously mounted WebDAV volume and cleans up its empty
-/// mountpoint directory (strictly via `std::fs::remove_dir`, NEVER `remove_dir_all`).
-pub async fn unmount_webdav_volume(mount_path: &Path, webdav_url: &str) -> Result<()> {
+/// Best-effort macOS kernel NFSv3 auto-mount of a local loopback TailCable
+/// NFSv3 storage bridge (`TailCable.localhost:/<export_seg>` with automatic
+/// fallback to `127.0.0.1:/<export_seg>` on DNS lookup failure).
+///
+/// Never fails the attach: returns `auto_mounted: false` with a diagnostic
+/// `note` on failure or on non-macOS operating systems (Windows/Linux clients
+/// use WebDAV auto-mount).
+pub async fn mount_nfs_volume(port: u16, volume_name: &str, slot_id: &str) -> StorageMountInfo {
+    let display_name = sanitize_volume_dir_name(volume_name, slot_id);
+    let export_seg = sanitize_nfs_export_segment(&display_name);
+    if port == 0 {
+        return StorageMountInfo {
+            mount_path: None,
+            webdav_url: format!("nfs://TailCable.localhost:0/{export_seg}"),
+            volume_name: display_name,
+            auto_mounted: false,
+            note: Some("invalid NFSv3 bridge port (0)".to_string()),
+        };
+    }
+
     #[cfg(target_os = "macos")]
     {
-        let _ = webdav_url;
-        unmount_webdav_macos(mount_path).await
+        mount_nfs_macos(port, &display_name, &export_seg, slot_id).await
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = slot_id;
+        StorageMountInfo {
+            mount_path: None,
+            webdav_url: format!("nfs://127.0.0.1:{port}/{export_seg}"),
+            volume_name: display_name,
+            auto_mounted: false,
+            note: Some(
+                "Kernel NFSv3 auto-mount is only used on macOS; Windows and Linux clients use WebDAV auto-mount."
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// Safely unmounts a previously mounted storage fast-path volume (NFSv3 or
+/// WebDAV) and cleans up its empty mountpoint directory (strictly via
+/// `std::fs::remove_dir`, NEVER `remove_dir_all`, and 100% VFS-free on macOS).
+///
+/// When `force_first` is `true` on macOS (e.g. Host A already disconnected),
+/// skips plain `/sbin/umount` (`unmount(path, 0)`) and goes straight to
+/// `/sbin/umount -f` (`MNT_FORCE`) so XNU does not hold `vfs_busy` for ~9s
+/// retrying dead NFSv3 RPCs.
+pub async fn unmount_storage_volume_with_force(
+    mount_path: &Path,
+    endpoint_url: &str,
+    force_first: bool,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = endpoint_url;
+        unmount_webdav_macos(mount_path, force_first).await
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = webdav_url;
+        let _ = (endpoint_url, force_first);
         unmount_webdav_windows(mount_path).await
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = mount_path;
-        unmount_webdav_linux(webdav_url).await
+        let _ = (mount_path, force_first);
+        unmount_webdav_linux(endpoint_url).await
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (mount_path, webdav_url);
+        let _ = (mount_path, endpoint_url, force_first);
         Ok(())
     }
+}
+
+/// Safely unmounts a previously mounted storage fast-path volume (NFSv3 or
+/// WebDAV) using graceful unmount first (`force_first = false`).
+pub async fn unmount_storage_volume(mount_path: &Path, endpoint_url: &str) -> Result<()> {
+    unmount_storage_volume_with_force(mount_path, endpoint_url, false).await
+}
+
+/// Safely unmounts a previously mounted WebDAV volume and cleans up its empty
+/// mountpoint directory (forwarding wrapper around [`unmount_storage_volume`]).
+pub async fn unmount_webdav_volume(mount_path: &Path, webdav_url: &str) -> Result<()> {
+    unmount_storage_volume(mount_path, webdav_url).await
 }
 
 /// Normalizes a macOS mount path purely in memory (zero filesystem syscalls)
@@ -1800,22 +1973,16 @@ async fn macos_is_mountpoint(target: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-async fn mount_webdav_macos(url: &str, display_name: &str, slot_id: &str) -> StorageMountInfo {
-    use std::time::Duration;
-    use tokio::process::Command as AsyncCommand;
-
+async fn prepare_macos_mountpoint(
+    display_name: &str,
+    slot_id: &str,
+) -> std::result::Result<PathBuf, String> {
     let root = default_storage_mount_root();
     if let Err(e) = std::fs::create_dir_all(&root) {
-        return StorageMountInfo {
-            mount_path: None,
-            webdav_url: url.to_string(),
-            volume_name: display_name.to_string(),
-            auto_mounted: false,
-            note: Some(format!(
-                "failed to create mount directory {}: {e}",
-                root.display()
-            )),
-        };
+        return Err(format!(
+            "failed to create mount directory {}: {e}",
+            root.display()
+        ));
     }
 
     let safe_slot = sanitize_volume_dir_name(slot_id, "slot");
@@ -1830,29 +1997,151 @@ async fn mount_webdav_macos(url: &str, display_name: &str, slot_id: &str) -> Sto
         }
     }
     if macos_is_mountpoint(&candidate).await {
-        return StorageMountInfo {
-            mount_path: None,
-            webdav_url: url.to_string(),
-            volume_name: display_name.to_string(),
-            auto_mounted: false,
-            note: Some(format!(
-                "all mountpoint slots for `{display_name}` are currently active; connect manually in Finder with {url}"
-            )),
-        };
+        return Err(format!(
+            "all mountpoint slots for `{display_name}` are currently active"
+        ));
     }
 
     if let Err(e) = std::fs::create_dir_all(&candidate) {
-        return StorageMountInfo {
-            mount_path: None,
-            webdav_url: url.to_string(),
-            volume_name: display_name.to_string(),
-            auto_mounted: false,
-            note: Some(format!(
-                "failed to create mountpoint {}: {e}",
-                candidate.display()
-            )),
-        };
+        return Err(format!(
+            "failed to create mountpoint {}: {e}",
+            candidate.display()
+        ));
     }
+
+    Ok(candidate)
+}
+
+#[cfg(target_os = "macos")]
+async fn mount_nfs_macos(
+    port: u16,
+    display_name: &str,
+    export_seg: &str,
+    slot_id: &str,
+) -> StorageMountInfo {
+    use std::time::Duration;
+    use tokio::process::Command as AsyncCommand;
+
+    let default_url = format!("nfs://TailCable.localhost:{port}/{export_seg}");
+    let candidate = match prepare_macos_mountpoint(display_name, slot_id).await {
+        Ok(path) => path,
+        Err(msg) => {
+            return StorageMountInfo {
+                mount_path: None,
+                webdav_url: default_url,
+                volume_name: display_name.to_string(),
+                auto_mounted: false,
+                note: Some(msg),
+            };
+        }
+    };
+
+    let options = build_macos_mount_nfs_options(port);
+    let mut host = "TailCable.localhost";
+    let mut attempt = 0u8;
+
+    loop {
+        let remote_spec = format!("{host}:/{export_seg}");
+        let mut cmd = AsyncCommand::new("/sbin/mount_nfs");
+        cmd.args(["-o", &options, &remote_spec])
+            .arg(&candidate)
+            .kill_on_drop(true);
+
+        match tokio::time::timeout(Duration::from_secs(8), cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => {
+                let endpoint_url = format!("nfs://{host}:{port}/{export_seg}");
+                if macos_is_mountpoint(&candidate).await {
+                    return StorageMountInfo {
+                        mount_path: Some(candidate),
+                        webdav_url: endpoint_url,
+                        volume_name: display_name.to_string(),
+                        auto_mounted: true,
+                        note: None,
+                    };
+                }
+                let _ = std::fs::remove_dir(&candidate);
+                return StorageMountInfo {
+                    mount_path: None,
+                    webdav_url: endpoint_url,
+                    volume_name: display_name.to_string(),
+                    auto_mounted: false,
+                    note: Some(format!(
+                        "mount_nfs exited 0 but {} was not active in /sbin/mount",
+                        candidate.display()
+                    )),
+                };
+            }
+            Ok(Ok(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if attempt == 0
+                    && host == "TailCable.localhost"
+                    && is_macos_nfs_host_lookup_error(&stderr, &stdout)
+                {
+                    host = "127.0.0.1";
+                    attempt = 1;
+                    continue;
+                }
+                if !macos_is_mountpoint(&candidate).await {
+                    let _ = std::fs::remove_dir(&candidate);
+                }
+                let detail = format!("{stderr} {stdout}").trim().to_string();
+                return StorageMountInfo {
+                    mount_path: None,
+                    webdav_url: format!("nfs://{host}:{port}/{export_seg}"),
+                    volume_name: display_name.to_string(),
+                    auto_mounted: false,
+                    note: Some(format!(
+                        "mount_nfs failed (exit={:?}): {detail}",
+                        out.status.code()
+                    )),
+                };
+            }
+            Ok(Err(e)) => {
+                if !macos_is_mountpoint(&candidate).await {
+                    let _ = std::fs::remove_dir(&candidate);
+                }
+                return StorageMountInfo {
+                    mount_path: None,
+                    webdav_url: format!("nfs://{host}:{port}/{export_seg}"),
+                    volume_name: display_name.to_string(),
+                    auto_mounted: false,
+                    note: Some(format!("failed to spawn /sbin/mount_nfs: {e}")),
+                };
+            }
+            Err(_) => {
+                if !macos_is_mountpoint(&candidate).await {
+                    let _ = std::fs::remove_dir(&candidate);
+                }
+                return StorageMountInfo {
+                    mount_path: None,
+                    webdav_url: format!("nfs://{host}:{port}/{export_seg}"),
+                    volume_name: display_name.to_string(),
+                    auto_mounted: false,
+                    note: Some("/sbin/mount_nfs timed out after 8s".to_string()),
+                };
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn mount_webdav_macos(url: &str, display_name: &str, slot_id: &str) -> StorageMountInfo {
+    use std::time::Duration;
+    use tokio::process::Command as AsyncCommand;
+
+    let candidate = match prepare_macos_mountpoint(display_name, slot_id).await {
+        Ok(path) => path,
+        Err(msg) => {
+            return StorageMountInfo {
+                mount_path: None,
+                webdav_url: url.to_string(),
+                volume_name: display_name.to_string(),
+                auto_mounted: false,
+                note: Some(format!("{msg}; connect manually in Finder with {url}")),
+            };
+        }
+    };
 
     let mut cmd = AsyncCommand::new("/sbin/mount_webdav");
     cmd.args(["-S", "-v", display_name, url])
@@ -1938,26 +2227,32 @@ async fn mount_webdav_macos(url: &str, display_name: &str, slot_id: &str) -> Sto
 }
 
 #[cfg(target_os = "macos")]
-async fn unmount_webdav_macos(mount_path: &Path) -> Result<()> {
+async fn unmount_webdav_macos(mount_path: &Path, force_first: bool) -> Result<()> {
     use std::time::Duration;
     use tokio::process::Command as AsyncCommand;
 
     if macos_is_mountpoint(mount_path).await {
-        // Step 1: Gentle `/sbin/umount` with a short 2.5s budget.
-        let mut umount_cmd = AsyncCommand::new("/sbin/umount");
-        umount_cmd.arg(mount_path).kill_on_drop(true);
-        let umount_ok = matches!(
-            tokio::time::timeout(Duration::from_millis(2500), umount_cmd.output()).await,
-            Ok(Ok(out)) if out.status.success()
-        );
+        // Step 1: Gentle `/sbin/umount` with a short 2.5s budget (skipped when
+        // `force_first == true`, e.g. dead NFSv3 upstream where plain
+        // `unmount(2)` would hold XNU's `vfs_busy` lock for ~9s).
+        let umount_ok = if force_first {
+            false
+        } else {
+            let mut umount_cmd = AsyncCommand::new("/sbin/umount");
+            umount_cmd.arg(mount_path).kill_on_drop(true);
+            matches!(
+                tokio::time::timeout(Duration::from_millis(2500), umount_cmd.output()).await,
+                Ok(Ok(out)) if out.status.success()
+            )
+        };
 
-        // Step 2: Fast kernel `MNT_FORCE` via `/sbin/umount -f` (3s budget) so a
-        // dead upstream `webdavfs` unmounts in milliseconds without VFS stalls.
+        // Step 2: Fast kernel `MNT_FORCE` via `/sbin/umount -f` (4s budget) so a
+        // dead upstream NFSv3 or `webdavfs` mount clears rapidly without stalling.
         let force_umount_ok = if !umount_ok && macos_is_mountpoint(mount_path).await {
             let mut force_cmd = AsyncCommand::new("/sbin/umount");
             force_cmd.arg("-f").arg(mount_path).kill_on_drop(true);
             matches!(
-                tokio::time::timeout(Duration::from_secs(3), force_cmd.output()).await,
+                tokio::time::timeout(Duration::from_secs(4), force_cmd.output()).await,
                 Ok(Ok(out)) if out.status.success()
             )
         } else {
@@ -2840,6 +3135,79 @@ mod tests {
             normalize_macos_mount_path(Path::new("/private/tmp2/foo")),
             "/private/tmp2/foo"
         );
+    }
+
+    #[test]
+    fn nfs_export_segment_options_mount_output_and_webdav_url_allowlist() {
+        // 1. Export segment sanitization (whitespace-free ASCII single segment)
+        assert_eq!(sanitize_nfs_export_segment("Drive E"), "Drive_E");
+        assert_eq!(sanitize_nfs_export_segment("Ventoy"), "Ventoy");
+        assert_eq!(
+            sanitize_nfs_export_segment("SanDisk 3.2Gen1"),
+            "SanDisk_3_2Gen1"
+        );
+        assert_eq!(sanitize_nfs_export_segment("我的硬盘"), "TailCable");
+        assert_eq!(sanitize_nfs_export_segment("   "), "TailCable");
+        assert_eq!(sanitize_nfs_export_segment("---__foo__---"), "foo");
+        assert_eq!(
+            sanitize_nfs_export_segment("../../../etc/passwd"),
+            "etc_passwd"
+        );
+
+        // 2. macOS mount_nfs option string & host lookup error classifier
+        let opts = build_macos_mount_nfs_options(18555);
+        assert_eq!(
+            opts,
+            "vers=3,tcp,port=18555,mountport=18555,locallocks,soft,intr,timeo=15,retrans=2,deadtimeout=10,rsize=131072,wsize=131072,nfc"
+        );
+        assert!(is_macos_nfs_host_lookup_error(
+            "mount_nfs: can't resolve host TailCable.localhost: nodename nor servname provided, or not known",
+            ""
+        ));
+        assert!(!is_macos_nfs_host_lookup_error(
+            "mount_nfs: can't mount /Drive_E from 127.0.0.1 onto /tmp/x: Connection refused",
+            ""
+        ));
+
+        // 3. parse_macos_mount_output handles real mount_nfs output with spaces in mountpoint
+        let nfs_mount_out = "\
+/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)
+TailCable.localhost:/Drive_E on /Users/kalicyh/TailCable/Drives/Drive E (nfs, nodev, nosuid, mounted by kalicyh)
+";
+        let parsed = parse_macos_mount_output(nfs_mount_out);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].0, "TailCable.localhost:/Drive_E");
+        assert_eq!(
+            parsed[1].1,
+            PathBuf::from("/Users/kalicyh/TailCable/Drives/Drive E")
+        );
+
+        // 4. validate_webdav_url accepts TailCable.localhost + loopback, rejects external/spoofed hosts
+        assert_eq!(
+            validate_webdav_url("http://TailCable.localhost:18555/").unwrap(),
+            "http://TailCable.localhost:18555/"
+        );
+        assert_eq!(
+            validate_webdav_url("http://tailcable.localhost:18555/").unwrap(),
+            "http://tailcable.localhost:18555/"
+        );
+        assert_eq!(
+            validate_webdav_url("http://127.0.0.1:18555/").unwrap(),
+            "http://127.0.0.1:18555/"
+        );
+        assert_eq!(
+            validate_webdav_url("http://[::1]:18555/").unwrap(),
+            "http://[::1]:18555/"
+        );
+        assert_eq!(
+            validate_webdav_url("http://localhost:18555/").unwrap(),
+            "http://localhost:18555/"
+        );
+        assert!(validate_webdav_url("http://evil.com:18555/").is_err());
+        assert!(validate_webdav_url("http://TailCable.localhost.evil.com:18555/").is_err());
+        assert!(validate_webdav_url("http://127.0.0.1@evil.com:18555/").is_err());
+        assert!(validate_webdav_url("http://TailCable.localhost:0/").is_err());
+        assert!(validate_webdav_url("file:///etc/passwd").is_err());
     }
 
     #[test]

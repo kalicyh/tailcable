@@ -644,7 +644,10 @@ describe("TailCable Spatial Desktop UI", () => {
     expect(screen.getByTestId("matrix-row-flashing")).toHaveTextContent("内置微虚拟机");
     expect(screen.getByTestId("matrix-row-boards")).toHaveTextContent("原生 PTY");
     expect(screen.getByTestId("matrix-row-storage-rw")).toHaveTextContent(
-      "自动文件级快通路（免驱动）",
+      "自动 WebDAV 文件直挂（免驱动）",
+    );
+    expect(screen.getByTestId("matrix-row-storage-rw")).toHaveTextContent(
+      "免驱动内核 NFSv3 极速直挂",
     );
     expect(screen.getByTestId("matrix-row-storage-format")).toHaveTextContent(
       "Linux 原生 / Win 需 usbipd-win",
@@ -1318,6 +1321,12 @@ describe("TailCable Spatial Desktop UI", () => {
     expect(table).toHaveTextContent("手机刷机");
     expect(table).toHaveTextContent("开发板调试");
     expect(table).toHaveTextContent("U 盘 / 移动硬盘");
+    expect(screen.getByTestId("matrix-row-storage-rw")).toHaveTextContent(
+      "免驱动内核 NFSv3 极速直挂",
+    );
+    expect(screen.getByTestId("matrix-row-storage-rw")).toHaveTextContent(
+      "千兆随机读写，访达直达",
+    );
     expect(table).toHaveTextContent("U 盘格式化 / 启动盘");
     expect(table).toHaveTextContent("键鼠等 HID 外设");
     expect(screen.getByTestId("support-matrix-interop")).toHaveTextContent("Win ↔ Linux");
@@ -1333,6 +1342,9 @@ describe("TailCable Spatial Desktop UI", () => {
     const enTable = await screen.findByTestId("support-matrix-table");
     expect(enTable).toHaveTextContent("Android Debug");
     expect(enTable).toHaveTextContent("File-Level Fast-Path");
+    expect(screen.getByTestId("matrix-row-storage-rw")).toHaveTextContent(
+      "Driver-Free Kernel NFSv3 Fast-Path",
+    );
     expect(enTable).toHaveTextContent("Built-in Micro-VM");
     expect(enTable).toHaveTextContent("SIP kernel lock");
     expect(screen.getByTestId("runtime-accordion")).toHaveTextContent(
@@ -1448,9 +1460,126 @@ describe("TailCable Spatial Desktop UI", () => {
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith("/Users/demo/TailCable/Drives/Ventoy");
     });
+    expect(screen.getByTestId("popover-storage-protocol-badge")).toHaveTextContent(
+      "WebDAV 文件直挂",
+    );
     fireEvent.click(screen.getByTestId("popover-copy-storage-url-btn"));
     await waitFor(() => {
       expect(writeText).toHaveBeenCalledWith("http://127.0.0.1:18555/");
+    });
+  });
+
+  it("renders storage_nfs (Kernel NFSv3) emerald badge, protocol pill, clean mount path without raw nfs:// clutter, and 1-click Finder open", async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const remoteNfsAvailable: SharedSlotInfo = {
+      slot_id: "01-5",
+      share_mode: { mode: "port_sticky", bus_id: "01", port_chain: [5] },
+      policy: { allow_peers: ["macbook-air-m4"], allow_tags: [], exclusive: true },
+      state: "available",
+      busid: "01-5",
+      host_os: "windows",
+      preferred_fast_path: "storage_nfs",
+      storage_volume_name: "Drive F",
+      current_device: {
+        vid: 0x0951,
+        pid: 0x1666,
+        manufacturer: "Kingston",
+        product: "DataTraveler",
+        speed: "super",
+        device_class: 0,
+        device_subclass: 0,
+        device_protocol: 0,
+        inferred_mode: "mass_storage",
+      },
+    };
+
+    const remoteNfsAttachedSlot: SharedSlotInfo = {
+      slot_id: "01-3",
+      share_mode: { mode: "port_sticky", bus_id: "01", port_chain: [3] },
+      policy: { allow_peers: ["macbook-air-m4"], allow_tags: [], exclusive: true },
+      state: "attached",
+      busid: "01-3",
+      host_os: "windows",
+      preferred_fast_path: "storage_nfs",
+      storage_volume_name: "Drive E",
+      current_device: {
+        vid: 0x0781,
+        pid: 0x5581,
+        manufacturer: "SanDisk",
+        product: "Ultra USB 3.0",
+        speed: "super",
+        device_class: 0,
+        device_subclass: 0,
+        device_protocol: 0,
+        inferred_mode: "mass_storage",
+      },
+    };
+
+    const pairedWithNfsAttached: StatusPayload = {
+      ...makePairedStatus(),
+      attachments: [
+        {
+          attachment_id: "win-flasher/01-3",
+          peer_addr: "win-flasher",
+          slot_id: "01-3",
+          lease_id: "lease-nfs",
+          sticky: true,
+          local_bridge_addr: "127.0.0.1:18666",
+          fast_path: "storage_nfs",
+          mount_path: "/Users/demo/TailCable/Drives/Drive E",
+          volume_name: "Drive E",
+          webdav_url: "nfs://TailCable.localhost:18666/Drive_E",
+          state: "attached",
+        },
+      ],
+    };
+
+    const { bridge, openStorageMount } = createMockBridge({
+      hostOs: "macos",
+      status: pairedWithNfsAttached,
+      remoteSlots: [remoteNfsAttachedSlot, remoteNfsAvailable],
+    });
+    render(<App bridge={bridge} pollIntervalMs={0} />);
+
+    // Emerald NFSv3 canvas caption + remote storage hint for storage_nfs preferred slot
+    expect(await screen.findByText("Drive E · NFSv3 极速直挂")).toBeInTheDocument();
+    expect(await screen.findByText("文件级直挂")).toBeInTheDocument();
+
+    // Open DevicePopover for the attached NFSv3 drive
+    const attachedDrive = screen.getByTestId("device-node-01-3");
+    fireEvent.pointerDown(attachedDrive, { button: 0, clientX: 120, clientY: 200 });
+    fireEvent.pointerUp(attachedDrive, { clientX: 120, clientY: 200 });
+
+    expect(await screen.findByTestId("popover-storage-fastpath-pill")).toHaveTextContent(
+      "NFSv3 极速直挂 · Drive E",
+    );
+    expect(screen.getByTestId("popover-storage-protocol-badge")).toHaveTextContent(
+      "NFSv3 内核极速直挂",
+    );
+    const panel = screen.getByTestId("popover-storage-fastpath-panel");
+    expect(panel).toHaveTextContent("/Users/demo/TailCable/Drives/Drive E");
+    // Must hide raw nfs:// URL clutter when cleanly auto-mounted!
+    expect(panel).not.toHaveTextContent("nfs://TailCable.localhost");
+    expect(screen.queryByTestId("popover-copy-storage-url-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("popover-copy-adb-cmd")).not.toBeInTheDocument();
+
+    // 1-click "在访达中打开" invokes openStorageMount with exact mount_path
+    const openBtn = screen.getByTestId("popover-open-storage-btn");
+    expect(openBtn).toHaveTextContent("在访达中打开");
+    fireEvent.click(openBtn);
+    await waitFor(() => {
+      expect(openStorageMount).toHaveBeenCalledWith("/Users/demo/TailCable/Drives/Drive E");
+    });
+
+    // Copy path copies mount_path
+    fireEvent.click(screen.getByTestId("popover-copy-storage-path-btn"));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith("/Users/demo/TailCable/Drives/Drive E");
     });
   });
 

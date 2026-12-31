@@ -62,16 +62,19 @@ pub struct ClientCapabilities {
     #[serde(default)]
     pub supports_fastpath_storage: bool,
     #[serde(default)]
+    pub supports_fastpath_storage_nfs: bool,
+    #[serde(default)]
     pub sticky_reenumeration: bool,
 }
 
-/// Native zero-VM protocol fast-path type (e.g. Serial PTY, ADB TCP, or macOS USB Storage WebDAV).
+/// Native zero-VM protocol fast-path type (Serial PTY, ADB TCP, WebDAV Storage, or NFSv3 Storage).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FastPathKind {
     Serial,
     Adb,
     Storage,
+    StorageNfs,
 }
 
 /// Control Plane requests sent from Client -> Host over `:32410`.

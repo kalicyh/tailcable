@@ -550,6 +550,7 @@ async fn control_codec_round_trips_requests_responses_and_events() {
                     supports_fastpath_serial: true,
                     supports_fastpath_adb: true,
                     supports_fastpath_storage: true,
+                    supports_fastpath_storage_nfs: true,
                     sticky_reenumeration: true,
                 },
             },
@@ -862,6 +863,7 @@ fn storage_fast_path_wire_fields_are_backward_compatible() {
     )
     .expect("parse legacy ClientCapabilities");
     assert!(!legacy_caps.supports_fastpath_storage);
+    assert!(!legacy_caps.supports_fastpath_storage_nfs);
 
     let legacy_fp: ControlResponse = serde_json::from_str(
         r#"{"type":"fast_path_ready","slot_id":"2-3","kind":"adb","session_token":"tok","data_port":32400}"#,
@@ -887,5 +889,42 @@ fn storage_fast_path_wire_fields_are_backward_compatible() {
             volume_name: Some(ref v),
             ..
         } if v == "Ventoy"
+    ));
+
+    // FastPathKind::StorageNfs ("storage_nfs") + ClientCapabilities::supports_fastpath_storage_nfs
+    let nfs_kind_json =
+        serde_json::to_string(&FastPathKind::StorageNfs).expect("serialize StorageNfs");
+    assert_eq!(nfs_kind_json, r#""storage_nfs""#);
+    let nfs_kind_back: FastPathKind =
+        serde_json::from_str(&nfs_kind_json).expect("deserialize StorageNfs");
+    assert_eq!(nfs_kind_back, FastPathKind::StorageNfs);
+
+    let nfs_caps = ClientCapabilities {
+        platform: "macos".into(),
+        supports_usbip: true,
+        supports_fastpath_serial: true,
+        supports_fastpath_adb: true,
+        supports_fastpath_storage: true,
+        supports_fastpath_storage_nfs: true,
+        sticky_reenumeration: true,
+    };
+    let nfs_caps_json = serde_json::to_string(&nfs_caps).expect("serialize nfs caps");
+    assert!(nfs_caps_json.contains(r#""supports_fastpath_storage_nfs":true"#));
+    let nfs_caps_back: ClientCapabilities =
+        serde_json::from_str(&nfs_caps_json).expect("deserialize nfs caps");
+    assert_eq!(nfs_caps_back, nfs_caps);
+    assert!(!ClientCapabilities::default().supports_fastpath_storage_nfs);
+
+    let nfs_fp: ControlResponse = serde_json::from_str(
+        r#"{"type":"fast_path_ready","slot_id":"2-3","kind":"storage_nfs","session_token":"tok","data_port":32400,"volume_name":"Drive E"}"#,
+    )
+    .expect("parse storage_nfs FastPathReady");
+    assert!(matches!(
+        nfs_fp,
+        ControlResponse::FastPathReady {
+            kind: FastPathKind::StorageNfs,
+            volume_name: Some(ref v),
+            ..
+        } if v == "Drive E"
     ));
 }

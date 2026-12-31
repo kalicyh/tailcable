@@ -118,14 +118,14 @@ function buildMatrixRows(zh: boolean): MatrixRow[] {
         scenario: "U 盘 / 移动硬盘",
         sub: "文件读写",
         winLinux: {
-          badge: "自动文件级快通路（免驱动）",
+          badge: "自动 WebDAV 文件直挂（免驱动）",
           sub: "/ 底层块设备",
           tone: "fastpath",
         },
-        macHost: { badge: "自动文件级快通路", sub: "免卸载", tone: "fastpath" },
+        macHost: { badge: "自动文件级快通路", sub: "免卸载 · NFSv3 / WebDAV", tone: "fastpath" },
         macClient: {
-          badge: "自动挂入访达",
-          sub: "~/TailCable/Drives（Win / Mac 通用）",
+          badge: "免驱动内核 NFSv3 极速直挂",
+          sub: "千兆随机读写，访达直达",
           tone: "fastpath",
         },
       },
@@ -186,14 +186,18 @@ function buildMatrixRows(zh: boolean): MatrixRow[] {
       scenario: "USB Drives & SSDs",
       sub: "File Read / Write",
       winLinux: {
-        badge: "Auto File-Level Fast-Path",
+        badge: "Auto WebDAV Mount (Driver-Free)",
         sub: "/ Block Device",
         tone: "fastpath",
       },
-      macHost: { badge: "File-Level Fast-Path", sub: "No unmount", tone: "fastpath" },
+      macHost: {
+        badge: "File-Level Fast-Path",
+        sub: "No unmount · NFSv3 / WebDAV",
+        tone: "fastpath",
+      },
       macClient: {
-        badge: "Auto Finder Mount",
-        sub: "~/TailCable/Drives (Win & Mac)",
+        badge: "Driver-Free Kernel NFSv3 Fast-Path",
+        sub: "Gigabit random R/W straight in Finder",
         tone: "fastpath",
       },
     },
@@ -789,16 +793,16 @@ export function DoctorDrawer() {
               <div className="text-[11.5px] font-semibold text-sky-300">Mac ↔ Mac</div>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
                 {zh
-                  ? "手机与开发板免驱直连，U 盘自动文件级互挂，底层刷机走内置微虚拟机。"
-                  : "Driverless phones & boards, auto file-level USB drives, built-in Micro-VM for raw flashing."}
+                  ? "手机与开发板免驱直连，U 盘免驱动内核 NFSv3 极速互挂，底层刷机走内置微虚拟机。"
+                  : "Driverless phones & boards, driver-free kernel NFSv3 USB drives, built-in Micro-VM for raw flashing."}
               </p>
             </div>
             <div className="rounded-2xl bg-white/[0.035] px-3.5 py-2.5 ring-1 ring-[var(--glass-border)]">
               <div className="text-[11.5px] font-semibold text-emerald-300">Mac ↔ Win/Linux</div>
               <p className="mt-1 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
                 {zh
-                  ? "全协议双向互通；Windows 与 Mac 共享的 U 盘均免驱动直挂访达，底层刷机与键鼠走内置微虚拟机。"
-                  : "Full two-way interop; Windows & Mac USB drives auto-mount driver-free into Finder, while raw flashing & HID use the built-in Micro-VM."}
+                  ? "全协议双向互通；Windows 与 Mac 共享的 U 盘在 macOS 走内核 NFSv3 极速直挂访达，Windows 走自动 WebDAV 挂载。"
+                  : "Full two-way interop; shared USB drives mount via kernel NFSv3 straight in macOS Finder and auto-WebDAV on Windows."}
               </p>
             </div>
             <div className="rounded-2xl bg-white/[0.035] px-3.5 py-2.5 ring-1 ring-[var(--glass-border)]">

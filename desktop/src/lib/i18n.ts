@@ -54,6 +54,8 @@ const ZH = {
   "canvas.badgeAdbFastpath": "ADB 原生直通 · {addr}",
   "canvas.badgeStorageFastpath": "U 盘直挂 · {volume}",
   "canvas.badgeStorageReady": "U 盘快通路 · 已就绪",
+  "canvas.badgeStorageNfsFastpath": "{volume} · NFSv3 极速直挂",
+  "canvas.badgeStorageNfsReady": "NFSv3 极速直挂 · 已就绪",
   "canvas.badgeRemoteStorageHint": "文件级直挂",
   "canvas.badgeReenumerating": "模式切换重连中...",
   "canvas.badgeSharedAny": "已共享 · 等待接入",
@@ -87,7 +89,10 @@ const ZH = {
   "popover.adbFastpathPill": "ADB 原生直通 · {addr}",
   "popover.adbCopyConnect": "复制 adb connect {addr}",
   "popover.storageFastpathPill": "U 盘文件级直挂 · {volume}",
+  "popover.storageNfsPill": "NFSv3 极速直挂 · {volume}",
   "popover.storageWebdavFallbackPill": "U 盘 WebDAV 快通路",
+  "popover.storageProtocolNfs": "NFSv3 内核极速直挂",
+  "popover.storageProtocolWebdav": "WebDAV 文件直挂",
   "popover.storageMountPath": "本地挂载路径",
   "popover.storageWebdavUrl": "本地 WebDAV 地址",
   "popover.storageOpenFinder": "在访达中打开",
@@ -323,6 +328,8 @@ const EN: Record<I18nKey, string> = {
   "canvas.badgeAdbFastpath": "Native ADB · {addr}",
   "canvas.badgeStorageFastpath": "Drive Mounted · {volume}",
   "canvas.badgeStorageReady": "Storage Fast-Path · Ready",
+  "canvas.badgeStorageNfsFastpath": "{volume} · NFSv3 Direct",
+  "canvas.badgeStorageNfsReady": "NFSv3 Direct · Ready",
   "canvas.badgeRemoteStorageHint": "File-Level Mount",
   "canvas.badgeReenumerating": "Re-enumerating...",
   "canvas.badgeSharedAny": "Shared · Waiting",
@@ -355,7 +362,10 @@ const EN: Record<I18nKey, string> = {
   "popover.adbFastpathPill": "Native ADB Fast-Path · {addr}",
   "popover.adbCopyConnect": "Copy adb connect {addr}",
   "popover.storageFastpathPill": "File-Level Drive · {volume}",
+  "popover.storageNfsPill": "NFSv3 Direct · {volume}",
   "popover.storageWebdavFallbackPill": "WebDAV Storage Fast-Path",
+  "popover.storageProtocolNfs": "Kernel NFSv3 Fast-Path",
+  "popover.storageProtocolWebdav": "WebDAV File Mount",
   "popover.storageMountPath": "Mount Path",
   "popover.storageWebdavUrl": "Local WebDAV URL",
   "popover.storageOpenFinder": "Open in Finder",
@@ -605,12 +615,12 @@ export function localizeDoctorCheck(
         ? {
             title: "串口 / ADB / U 盘原生快通路（零虚拟机）",
             summary:
-              "已就绪：可在本机免虚拟机直接使用远端 UART 串口 PTY、ADB 调试（自动注册 adb devices）与 Windows / macOS 共享的 U 盘文件级直挂。",
+              "已就绪：可在本机免虚拟机直接使用远端 UART 串口 PTY、ADB 调试（自动注册 adb devices）与 U 盘免驱动内核 NFSv3 极速直挂（千兆随机读写，访达直达）。",
           }
         : {
-            title: "Native UART, ADB & Storage Fast-Path (Zero-VM)",
+            title: "Native UART, ADB & NFSv3 Storage Fast-Path (Zero-VM)",
             summary:
-              "Ready: attach remote UART serial PTYs, native ADB (auto-registered in adb devices), and Windows/macOS USB storage file-level mounts with zero VM.",
+              "Ready: attach remote UART serial PTYs, native ADB (auto-registered in adb devices), and driver-free kernel NFSv3 USB drive mounts (gigabit random R/W straight in Finder) with zero VM.",
           };
 
     case "macos.client.microvm_runtime":

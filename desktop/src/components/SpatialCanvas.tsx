@@ -231,7 +231,9 @@ export function SpatialCanvas() {
       const usb: UsbDeviceSummary | null = matchingSlot?.current_device ?? null;
       const modeMeta = getModeBadge(usb?.inferred_mode ?? "unknown", locale);
       const isReenum = att.state === "reenumerating";
-      const isStorageFastpath = !isReenum && att.fast_path === "storage";
+      const isStorageNfsFastpath = !isReenum && att.fast_path === "storage_nfs";
+      const isStorageWebdavFastpath = !isReenum && att.fast_path === "storage";
+      const isStorageFastpath = isStorageNfsFastpath || isStorageWebdavFastpath;
       const isAdbFastpath = Boolean(
         !isReenum &&
           !isStorageFastpath &&
@@ -240,9 +242,13 @@ export function SpatialCanvas() {
       );
 
       const fastpathGlow = isStorageFastpath || isAdbFastpath;
-      const storageCaption = att.volume_name
-        ? t("canvas.badgeStorageFastpath", { volume: att.volume_name })
-        : t("canvas.badgeStorageReady");
+      const storageCaption = isStorageNfsFastpath
+        ? att.volume_name
+          ? t("canvas.badgeStorageNfsFastpath", { volume: att.volume_name })
+          : t("canvas.badgeStorageNfsReady")
+        : att.volume_name
+          ? t("canvas.badgeStorageFastpath", { volume: att.volume_name })
+          : t("canvas.badgeStorageReady");
 
       left.push({
         id: `remote-attached:${att.attachment_id}`,
@@ -280,7 +286,9 @@ export function SpatialCanvas() {
         if (attachedRemoteKey.has(rSlot.slot_id)) continue;
         const usb = rSlot.current_device ?? null;
         const modeMeta = getModeBadge(usb?.inferred_mode ?? "unknown", locale);
-        const prefersStorage = rSlot.preferred_fast_path === "storage";
+        const prefersStorage =
+          rSlot.preferred_fast_path === "storage" ||
+          rSlot.preferred_fast_path === "storage_nfs";
         right.push({
           id: `remote-avail:${selectedPeer.hostname}/${rSlot.slot_id}`,
           side: "right",

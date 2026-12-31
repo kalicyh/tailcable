@@ -124,14 +124,25 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
   const title = usbDevice ? formatDeviceName(usbDevice, locale) : slotId;
   const modeMeta = usbDevice ? getModeBadge(usbDevice.inferred_mode, locale) : null;
   const speedMeta = usbDevice ? formatSpeed(usbDevice.speed) : null;
-  const kind = inferDeviceKind(usbDevice);
 
-  const isStorageFastpath =
+  const isStorageNfsFastpath =
+    item.origin === "remote_attached" && item.attachment.fast_path === "storage_nfs";
+  const isStorageWebdavFastpath =
     item.origin === "remote_attached" && item.attachment.fast_path === "storage";
+  const isStorageFastpath = isStorageNfsFastpath || isStorageWebdavFastpath;
+  const kind = isStorageFastpath && !usbDevice ? "storage" : inferDeviceKind(usbDevice);
+
   const storageMountPath = isStorageFastpath ? (item.attachment.mount_path ?? null) : null;
   const storageWebdavUrl = isStorageFastpath ? (item.attachment.webdav_url ?? null) : null;
   const storageVolumeName = isStorageFastpath ? (item.attachment.volume_name ?? null) : null;
-  const storageOpenTarget = storageMountPath ?? storageWebdavUrl;
+  const storageOpenTarget =
+    storageMountPath ?? (storageWebdavUrl && !isStorageNfsFastpath ? storageWebdavUrl : null);
+  const showStorageUrlRow = Boolean(
+    storageWebdavUrl && !(isStorageNfsFastpath && storageMountPath),
+  );
+  const storageProtocolLabel = isStorageNfsFastpath
+    ? t("popover.storageProtocolNfs")
+    : t("popover.storageProtocolWebdav");
 
   const accent: "idle" | "emerald" | "sky" | "amber" =
     item.origin === "local_shared"
@@ -242,9 +253,13 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
                     }`}
                   >
                     {isStorageFastpath
-                      ? storageVolumeName
-                        ? t("popover.storageFastpathPill", { volume: storageVolumeName })
-                        : t("popover.storageWebdavFallbackPill")
+                      ? isStorageNfsFastpath
+                        ? storageVolumeName
+                          ? t("popover.storageNfsPill", { volume: storageVolumeName })
+                          : t("popover.storageProtocolNfs")
+                        : storageVolumeName
+                          ? t("popover.storageFastpathPill", { volume: storageVolumeName })
+                          : t("popover.storageWebdavFallbackPill")
                       : adbBridgeAddr
                         ? t("popover.adbFastpathPill", { addr: adbBridgeAddr })
                         : t("canvas.badgeAttachedLocal")}
@@ -358,27 +373,37 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
         )}
 
         {/* Storage File-Level Fast-Path panel with 1-click Open in Finder/Explorer & copy buttons */}
-        {isStorageFastpath && (storageMountPath || storageWebdavUrl) && (
+        {isStorageFastpath && (storageMountPath || showStorageUrlRow) && (
           <div
             data-testid="popover-storage-fastpath-panel"
             className="mt-3 space-y-2.5 rounded-xl bg-emerald-500/11 p-3 ring-1 ring-emerald-400/30"
           >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[10.5px] text-emerald-300/90">
+                <HardDrive className="h-3 w-3 shrink-0" />
+                <span>
+                  {storageMountPath ? t("popover.storageMountPath") : t("popover.storageWebdavUrl")}
+                </span>
+              </div>
+              <span
+                data-testid="popover-storage-protocol-badge"
+                className="shrink-0 rounded-full bg-emerald-500/18 px-2 py-[1px] text-[10px] font-medium text-emerald-200 ring-1 ring-emerald-400/30"
+              >
+                {storageProtocolLabel}
+              </span>
+            </div>
             {storageMountPath && (
-              <div>
-                <div className="flex items-center gap-1.5 text-[10.5px] text-emerald-300/90">
-                  <HardDrive className="h-3 w-3 shrink-0" />
-                  <span>{t("popover.storageMountPath")}</span>
-                </div>
-                <div className="mt-0.5 truncate font-mono text-[11.5px] text-emerald-100 select-text">
-                  {storageMountPath}
-                </div>
+              <div className="truncate font-mono text-[11.5px] text-emerald-100 select-text">
+                {storageMountPath}
               </div>
             )}
-            {storageWebdavUrl && (
+            {showStorageUrlRow && storageWebdavUrl && (
               <div>
-                <div className="text-[10.5px] text-[var(--ink-muted)]">
-                  {t("popover.storageWebdavUrl")}
-                </div>
+                {storageMountPath && (
+                  <div className="text-[10.5px] text-[var(--ink-muted)]">
+                    {t("popover.storageWebdavUrl")}
+                  </div>
+                )}
                 <div className="mt-0.5 truncate font-mono text-[11px] text-[var(--ink-secondary)] select-text">
                   {storageWebdavUrl}
                 </div>
@@ -420,7 +445,7 @@ export function DevicePopover({ item, onClose }: DevicePopoverProps) {
                   )}
                 </button>
               )}
-              {storageWebdavUrl && (
+              {showStorageUrlRow && storageWebdavUrl && (
                 <button
                   type="button"
                   data-testid="popover-copy-storage-url-btn"

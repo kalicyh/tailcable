@@ -682,7 +682,7 @@ impl PortStickyLeaseManager {
                 format!("no USB device is currently present in slot '{slot_id}'"),
             ));
         };
-        let volume_name = if kind == FastPathKind::Storage {
+        let volume_name = if matches!(kind, FastPathKind::Storage | FastPathKind::StorageNfs) {
             slot.storage_volume_name.clone()
         } else {
             None

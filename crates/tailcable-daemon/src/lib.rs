@@ -11,6 +11,7 @@ pub mod config;
 pub mod control;
 pub mod ipc;
 pub mod lease;
+pub mod nfs;
 pub mod runtime;
 pub mod webdav;
 
@@ -44,15 +45,16 @@ pub use lease::{
     LeaseNotification, PortStickyLeaseManager, PresentUsbDevice, SlotLifecycleState,
     TokenValidationError,
 };
+pub use nfs::{serve_nfs_stream, NfsExportState, NfsServerConfig};
 pub use runtime::{
     create_and_start_transport_for_config, create_and_start_tsnet_transport,
     create_transport_for_config, create_tsnet_transport, devid_from_busid, enumerated_to_present,
     find_adb_binary, AdbTransportFactory, BuiltTransport, ClientAttachHook, EnumeratedDeviceMap,
-    HostDeviceBackendFactory, HostHotplugBridge, HostHotplugHandle, NusbAdbTransportFactory,
-    NusbDeviceBackendFactory, StickyAttachConfig, StickyAttachEvent, StickyAttachHandle,
-    StickyAttachOptions, StickyAttachSupervisor, StorageExportMap, StorageVolumeResolver,
-    SysStorageVolumeResolver, UsbIpDataHandler, ADB_FASTPATH_PORT_END, ADB_FASTPATH_PORT_START,
-    STORAGE_FASTPATH_PORT_END, STORAGE_FASTPATH_PORT_START,
+    HostDeviceBackendFactory, HostHotplugBridge, HostHotplugHandle, NfsExportStateMap,
+    NusbAdbTransportFactory, NusbDeviceBackendFactory, StickyAttachConfig, StickyAttachEvent,
+    StickyAttachHandle, StickyAttachOptions, StickyAttachSupervisor, StorageExportMap,
+    StorageVolumeResolver, SysStorageVolumeResolver, UsbIpDataHandler, ADB_FASTPATH_PORT_END,
+    ADB_FASTPATH_PORT_START, STORAGE_FASTPATH_PORT_END, STORAGE_FASTPATH_PORT_START,
 };
 pub use tailcable_net::{
     HybridTransport, LanConfig, LanDiscoveredPeer, LanPairingCode, OutgoingLanPairInfo,
@@ -125,6 +127,7 @@ struct RuntimeWiring {
     auto_adb_connect: bool,
     prefer_storage_fastpath: bool,
     auto_mount_storage: bool,
+    prefer_storage_nfs: Option<bool>,
 }
 
 /// High-level TailCable daemon coordinating [`MeshTransport`], [`PortStickyLeaseManager`],
@@ -253,13 +256,24 @@ impl TailCableDaemon {
         guard.prefer_storage_fastpath = prefer;
     }
 
-    /// Explicitly enables or disables client OS WebDAV auto-mounting on Storage Fast-Path attach.
+    /// Explicitly enables or disables client OS storage auto-mounting on Storage Fast-Path attach.
     pub fn set_auto_mount_storage(&self, auto_mount: bool) {
         let mut guard = self
             .wiring
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.auto_mount_storage = auto_mount;
+    }
+
+    /// Explicitly overrides whether client Storage Fast-Path attachments use embedded NFSv3
+    /// (`FastPathKind::StorageNfs`) or WebDAV (`FastPathKind::Storage`). When unset, defaults to
+    /// `true` on macOS and `false` on Windows/Linux.
+    pub fn set_prefer_storage_nfs(&self, prefer: bool) {
+        let mut guard = self
+            .wiring
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.prefer_storage_nfs = Some(prefer);
     }
 
     /// Wires a custom host-side [`StorageVolumeResolver`] and optional host-side storage fast-path
@@ -475,11 +489,16 @@ impl TailCableDaemon {
             .hotplug_bridge()
             .map(|b| b.storage_exports())
             .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(HashMap::new())));
-        let data_handler = UsbIpDataHandler::with_storage_cache(
+        let nfs_exports = self
+            .hotplug_bridge()
+            .map(|b| b.nfs_exports())
+            .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(HashMap::new())));
+        let data_handler = UsbIpDataHandler::with_storage_and_nfs_cache(
             registry,
             adb_factory,
             enumerated_devices,
             storage_exports,
+            nfs_exports,
             storage_resolver,
         );
 
@@ -681,6 +700,7 @@ impl IpcHandler for TailCableDaemon {
                             auto_adb_connect: guard.auto_adb_connect,
                             prefer_storage_fastpath: guard.prefer_storage_fastpath,
                             auto_mount_storage: guard.auto_mount_storage,
+                            prefer_storage_nfs: guard.prefer_storage_nfs,
                         },
                     )
                 };

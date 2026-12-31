@@ -3050,6 +3050,7 @@ async fn storage_fastpath_e2e_macos_host_webdav_crud_range_and_detach() {
     });
     client_daemon.set_vhci_adapter(Some(Arc::clone(&vhci) as _));
     client_daemon.set_auto_mount_storage(false);
+    client_daemon.set_prefer_storage_nfs(false);
 
     let host_services = host_daemon
         .start_live_services(IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))
@@ -3596,6 +3597,7 @@ async fn windows_usbstor_storage_fastpath_fallback_when_raw_open_fails_serves_we
     );
     client_daemon.set_vhci_adapter(Some(Arc::clone(&vhci) as _));
     client_daemon.set_auto_mount_storage(false);
+    client_daemon.set_prefer_storage_nfs(false);
 
     let host_services = host_daemon
         .start_live_services(IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))
@@ -4345,5 +4347,609 @@ async fn storage_export_cache_serves_parallel_webdav_in_one_resolve_evicts_on_di
         "4 concurrent cache-miss WebDAV connections must coalesce into strictly 1 resolve"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn storage_nfs_fastpath_e2e_over_data_plane_serves_mount_read_write_and_evicts_handles() {
+    use std::net::Ipv6Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tailcable_sys::{
+        AttachedPortHandle, AttachedPortInfo, ClientVhciAdapter, EnumeratedUsbDevice, HotplugEvent,
+        StorageExportRoot, TopologyProvider, VhciBackendKind,
+    };
+    use tailcable_usbip::{DeviceRegistry, UsbDeviceBackend};
+
+    use crate::nfs::xdr::{
+        create_mode, mount_proc, mount_stat, nfs_proc, nfs_stat, read_rpc_record, stable_how,
+        write_rpc_record_unflushed, XdrReader, XdrWriter, ACCEPT_SUCCESS, AUTH_NONE, AUTH_UNIX,
+        MOUNT_V3, MSG_TYPE_CALL, MSG_TYPE_REPLY, NFS_V3, PROG_MOUNT, PROG_NFS,
+        REPLY_STAT_MSG_ACCEPTED, RPC_VERSION,
+    };
+    use crate::runtime::{HostDeviceBackendFactory, StorageVolumeResolver, UsbIpDataHandler};
+
+    struct MockNfsTopology {
+        devices: std::sync::Mutex<Vec<EnumeratedUsbDevice>>,
+        hotplug_rx: std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<HotplugEvent>>>,
+    }
+    impl TopologyProvider for MockNfsTopology {
+        fn list_devices(&self) -> tailcable_sys::Result<Vec<EnumeratedUsbDevice>> {
+            Ok(self.devices.lock().expect("lock").clone())
+        }
+        fn resolve_physical_slot(&self, dev: &EnumeratedUsbDevice) -> PhysicalSlotId {
+            PhysicalSlotId::new(dev.bus_id.clone(), dev.port_chain.clone())
+        }
+        fn watch_hotplug(
+            &self,
+        ) -> tailcable_sys::Result<tokio::sync::mpsc::Receiver<HotplugEvent>> {
+            self.hotplug_rx
+                .lock()
+                .expect("lock")
+                .take()
+                .ok_or_else(|| tailcable_sys::SysError::Usb("hotplug rx already taken".into()))
+        }
+    }
+
+    struct FailingRawFactory;
+    #[async_trait]
+    impl HostDeviceBackendFactory for FailingRawFactory {
+        async fn open_device(
+            &self,
+            _dev: &EnumeratedUsbDevice,
+        ) -> Result<Arc<dyn UsbDeviceBackend>> {
+            Err(DaemonError::UsbIp("USBSTOR owns mass storage".into()))
+        }
+    }
+
+    struct CountingVolumeResolver {
+        vol_dir: std::path::PathBuf,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl StorageVolumeResolver for CountingVolumeResolver {
+        async fn resolve_volumes(&self, _dev: &EnumeratedUsbDevice) -> Result<StorageExportRoot> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(StorageExportRoot::SingleVolume {
+                name: "Drive E".into(),
+                path: self.vol_dir.clone(),
+            })
+        }
+    }
+
+    struct NeverVhci(AtomicUsize);
+    #[async_trait]
+    impl ClientVhciAdapter for NeverVhci {
+        async fn attach(
+            &self,
+            local_addr: SocketAddr,
+            busid: &str,
+            devid: u32,
+            speed: UsbSpeed,
+        ) -> tailcable_sys::Result<AttachedPortHandle> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(AttachedPortHandle {
+                rhport: 0,
+                busid: busid.to_string(),
+                devid,
+                speed,
+                backend: VhciBackendKind::LinuxVhciHcd,
+                local_addr,
+            })
+        }
+        async fn detach(&self, _handle: &AttachedPortHandle) -> tailcable_sys::Result<()> {
+            Ok(())
+        }
+        async fn list_attached(&self) -> tailcable_sys::Result<Vec<AttachedPortInfo>> {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn rpc_call(
+        stream: &mut TcpStream,
+        xid: u32,
+        prog: u32,
+        vers: u32,
+        proc_num: u32,
+        args: &[u8],
+    ) -> Vec<u8> {
+        let mut req = XdrWriter::with_capacity(64 + args.len());
+        req.write_u32(xid);
+        req.write_u32(MSG_TYPE_CALL);
+        req.write_u32(RPC_VERSION);
+        req.write_u32(prog);
+        req.write_u32(vers);
+        req.write_u32(proc_num);
+        // AUTH_UNIX (uid=501, gid=20)
+        let mut auth = XdrWriter::new();
+        auth.write_u32(0); // stamp
+        auth.write_string("macbook");
+        auth.write_u32(501);
+        auth.write_u32(20);
+        auth.write_u32(0); // gids len
+        req.write_u32(AUTH_UNIX);
+        req.write_opaque(&auth.into_vec());
+        // AUTH_NONE verifier
+        req.write_u32(AUTH_NONE);
+        req.write_opaque(&[]);
+        req.write_raw(args);
+
+        write_rpc_record_unflushed(stream, &req.into_vec())
+            .await
+            .expect("write rpc record");
+        stream.flush().await.expect("flush rpc record");
+
+        let reply = tokio::time::timeout(Duration::from_secs(3), read_rpc_record(stream))
+            .await
+            .expect("rpc reply timeout")
+            .expect("rpc reply io")
+            .expect("rpc reply frame");
+
+        let mut r = XdrReader::new(&reply);
+        assert_eq!(r.read_u32().unwrap(), xid);
+        assert_eq!(r.read_u32().unwrap(), MSG_TYPE_REPLY);
+        assert_eq!(r.read_u32().unwrap(), REPLY_STAT_MSG_ACCEPTED);
+        let _verf_flavor = r.read_u32().unwrap();
+        let _verf_body = r.read_opaque(400).unwrap();
+        assert_eq!(r.read_u32().unwrap(), ACCEPT_SUCCESS);
+        reply[reply.len() - r.remaining()..].to_vec()
+    }
+
+    fn skip_fattr3(r: &mut XdrReader<'_>) {
+        let _ = r.read_u32().unwrap(); // type
+        let _ = r.read_u32().unwrap(); // mode
+        let _ = r.read_u32().unwrap(); // nlink
+        let _ = r.read_u32().unwrap(); // uid
+        let _ = r.read_u32().unwrap(); // gid
+        let _ = r.read_u64().unwrap(); // size
+        let _ = r.read_u64().unwrap(); // used
+        let _ = r.read_u32().unwrap(); // specdata1
+        let _ = r.read_u32().unwrap(); // specdata2
+        let _ = r.read_u64().unwrap(); // fsid
+        let _ = r.read_u64().unwrap(); // fileid
+        let _ = r.read_nfstime3().unwrap(); // atime
+        let _ = r.read_nfstime3().unwrap(); // mtime
+        let _ = r.read_nfstime3().unwrap(); // ctime
+    }
+
+    fn skip_post_op_attr(r: &mut XdrReader<'_>) {
+        if r.read_bool().unwrap() {
+            skip_fattr3(r);
+        }
+    }
+
+    fn skip_wcc_data(r: &mut XdrReader<'_>) {
+        if r.read_bool().unwrap() {
+            let _ = r.read_u64().unwrap();
+            let _ = r.read_nfstime3().unwrap();
+            let _ = r.read_nfstime3().unwrap();
+        }
+        skip_post_op_attr(r);
+    }
+
+    fn write_empty_sattr3(w: &mut XdrWriter) {
+        w.write_bool(false); // mode
+        w.write_bool(false); // uid
+        w.write_bool(false); // gid
+        w.write_bool(false); // size
+        w.write_u32(0); // atime DONT_CHANGE
+        w.write_u32(0); // mtime DONT_CHANGE
+    }
+
+    let dir = temp_test_dir("storage-nfs-e2e");
+    let vol_dir = dir.join("drive_e");
+    std::fs::create_dir_all(&vol_dir).expect("mkdir drive_e");
+    std::fs::write(vol_dir.join("seed.txt"), b"hello-nfsv3-usb").expect("write seed");
+    std::fs::write(vol_dir.join("中文报告.txt"), b"utf8-ok").expect("write utf8");
+
+    let hub = MockMeshHub::new();
+    let host_t = Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("win-nfs-host"));
+    let client_t =
+        Arc::new(LocalMockTransport::new(Arc::clone(&hub)).with_node_id("mac-nfs-client"));
+
+    let host_cfg = TailCableConfig {
+        hostname: "win-nfs-host".into(),
+        state_dir: dir.join("host"),
+        ..TailCableConfig::default()
+    };
+    let client_cfg = TailCableConfig {
+        hostname: "mac-nfs-client".into(),
+        state_dir: dir.join("client"),
+        ..TailCableConfig::default()
+    };
+    host_t
+        .start(host_cfg.to_mesh_config())
+        .await
+        .expect("start host");
+    client_t
+        .start(client_cfg.to_mesh_config())
+        .await
+        .expect("start client");
+
+    let host_daemon = TailCableDaemon::new(host_cfg, host_t).expect("host daemon");
+    let client_daemon = TailCableDaemon::new(client_cfg, client_t).expect("client daemon");
+
+    let usb_dev = EnumeratedUsbDevice {
+        device_id: "win-nfs-disk".into(),
+        bus_id: "3635".into(),
+        port_chain: vec![13, 1],
+        busnum: None,
+        device_address: 6,
+        busid: "3635-13.1".into(),
+        devid: crate::runtime::devid_from_busid("3635-13.1"),
+        sysfs_path: None,
+        location_id: None,
+        windows_instance_id: Some("USB\\VID_0781&PID_5591\\NFS01".into()),
+        windows_location_paths: Vec::new(),
+        windows_driver: Some("USBSTOR".into()),
+        summary: UsbDeviceSummary {
+            vid: 0x0781,
+            pid: 0x5591,
+            manufacturer: Some("SanDisk".into()),
+            product: Some("SanDisk Extreme".into()),
+            serial: Some("NFS01".into()),
+            speed: UsbSpeed::Super,
+            device_class: 0,
+            device_subclass: 0,
+            device_protocol: 0,
+            interfaces: vec![UsbInterfaceSummary {
+                interface_number: 0,
+                class: 0x08,
+                subclass: 0x06,
+                protocol: 0x50,
+                interface_name: Some("Mass Storage".into()),
+            }],
+            inferred_mode: InferredDeviceMode::MassStorage,
+        },
+    };
+
+    let (_hp_tx, hp_rx) = tokio::sync::mpsc::channel(8);
+    let topology = Arc::new(MockNfsTopology {
+        devices: std::sync::Mutex::new(vec![usb_dev.clone()]),
+        hotplug_rx: std::sync::Mutex::new(Some(hp_rx)),
+    });
+    let registry = Arc::new(DeviceRegistry::new());
+    let resolver = Arc::new(CountingVolumeResolver {
+        vol_dir: vol_dir.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let vhci = Arc::new(NeverVhci(AtomicUsize::new(0)));
+
+    host_daemon.set_storage_volume_resolver(Some(Arc::clone(&resolver) as _), Some(true));
+    host_daemon.set_host_runtime(topology, Arc::clone(&registry), Arc::new(FailingRawFactory));
+
+    client_daemon.set_vhci_adapter(Some(Arc::clone(&vhci) as _));
+    client_daemon.set_auto_mount_storage(false);
+    client_daemon.set_prefer_storage_nfs(true);
+
+    let host_services = host_daemon
+        .start_live_services(IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))))
+        .await
+        .expect("start host live services");
+    let client_services = client_daemon
+        .start_services(
+            UsbIpDataHandler::new(Arc::new(DeviceRegistry::new())),
+            IpcEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("start client services");
+
+    // 1. Host shares Mass Storage slot even though raw USB open fails under USBSTOR.
+    let shared_slot = match IpcClient::call(
+        host_services.ipc.endpoint(),
+        IpcRequest::Share {
+            slot_id: "3635-13.1".into(),
+            share_mode: ShareMode::PortSticky(PhysicalSlotId::new("3635", vec![13, 1])),
+            policy: AccessPolicy::for_peers(["mac-nfs-client"]),
+        },
+    )
+    .await
+    .expect("share")
+    {
+        IpcResponse::Shared { slot } => *slot,
+        other => panic!("expected Shared, got {other:?}"),
+    };
+    assert_eq!(shared_slot.preferred_fast_path, Some(FastPathKind::Storage));
+    assert_eq!(shared_slot.storage_volume_name.as_deref(), Some("Drive E"));
+
+    // 2. Client attaches with StorageNfs enabled -> zero VHCI calls, nfs:// endpoint URL!
+    let attachment = match IpcClient::call(
+        client_services.ipc.endpoint(),
+        IpcRequest::Attach {
+            peer_addr: "win-nfs-host".into(),
+            slot_id: "3635-13.1".into(),
+            sticky: true,
+            control_port: None,
+        },
+    )
+    .await
+    .expect("attach")
+    {
+        IpcResponse::Attached { attachment } => *attachment,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    assert_eq!(attachment.fast_path, Some(FastPathKind::StorageNfs));
+    assert_eq!(attachment.volume_name.as_deref(), Some("Drive E"));
+    assert_eq!(vhci.0.load(Ordering::SeqCst), 0);
+    let bridge_addr = attachment.local_bridge_addr.expect("bridge addr");
+    let endpoint_url = attachment.webdav_url.as_deref().expect("nfs endpoint url");
+    assert!(
+        endpoint_url.starts_with("nfs://")
+            && endpoint_url.ends_with(&format!(":{}/Drive_E", bridge_addr.port())),
+        "unexpected nfs endpoint url: {endpoint_url}"
+    );
+
+    // 3. Connection 1 (IPv4 loopback): MOUNTv3 MNT returns 16-byte root file handle.
+    let root_fh = {
+        let mut mnt_conn = TcpStream::connect(bridge_addr)
+            .await
+            .expect("connect v4 bridge for MOUNTv3");
+        let mut mnt_args = XdrWriter::new();
+        mnt_args.write_string("/Drive_E");
+        let rep = rpc_call(
+            &mut mnt_conn,
+            1,
+            PROG_MOUNT,
+            MOUNT_V3,
+            mount_proc::MNT,
+            &mnt_args.into_vec(),
+        )
+        .await;
+        let mut r = XdrReader::new(&rep);
+        assert_eq!(r.read_u32().unwrap(), mount_stat::MNT3_OK);
+        let fh = r.read_opaque(64).unwrap();
+        assert_eq!(fh.len(), 16);
+        fh
+    };
+
+    // 4. Connection 2 (SEPARATE TCP stream — uses IPv6 `[::1]:port` when available to also verify
+    //    dual-stack `TailCable.localhost` binding, and proves shared `Arc<NfsExportState>` across
+    //    MOUNTv3 and NFSv3 connections!).
+    let mut nfs_conn =
+        match TcpStream::connect(SocketAddr::from((Ipv6Addr::LOCALHOST, bridge_addr.port()))).await
+        {
+            Ok(s) => s,
+            Err(_) => TcpStream::connect(bridge_addr)
+                .await
+                .expect("connect v4 bridge for NFSv3"),
+        };
+
+    // 4a. FSSTAT
+    let mut fsstat_args = XdrWriter::new();
+    fsstat_args.write_opaque(&root_fh);
+    let fsstat_rep = rpc_call(
+        &mut nfs_conn,
+        2,
+        PROG_NFS,
+        NFS_V3,
+        nfs_proc::FSSTAT,
+        &fsstat_args.into_vec(),
+    )
+    .await;
+    {
+        let mut r = XdrReader::new(&fsstat_rep);
+        assert_eq!(r.read_u32().unwrap(), nfs_stat::NFS3_OK);
+        skip_post_op_attr(&mut r);
+        let tbytes = r.read_u64().unwrap();
+        assert!(tbytes > 0, "expected positive FSSTAT tbytes");
+    }
+
+    // 4b. READDIRPLUS sees both ASCII and UTF-8 filenames on the shared drive.
+    let mut rdp_args = XdrWriter::new();
+    rdp_args.write_opaque(&root_fh);
+    rdp_args.write_u64(0);
+    rdp_args.write_fixed_opaque(&[0u8; 8]);
+    rdp_args.write_u32(4096);
+    rdp_args.write_u32(16384);
+    let rdp_rep = rpc_call(
+        &mut nfs_conn,
+        3,
+        PROG_NFS,
+        NFS_V3,
+        nfs_proc::READDIRPLUS,
+        &rdp_args.into_vec(),
+    )
+    .await;
+    {
+        let mut r = XdrReader::new(&rdp_rep);
+        assert_eq!(r.read_u32().unwrap(), nfs_stat::NFS3_OK);
+        skip_post_op_attr(&mut r);
+        let _verf = r.read_fixed_opaque::<8>().unwrap();
+        let mut names = Vec::new();
+        while r.read_bool().unwrap() {
+            let _fileid = r.read_u64().unwrap();
+            names.push(r.read_string(255).unwrap());
+            let _cookie = r.read_u64().unwrap();
+            skip_post_op_attr(&mut r);
+            if r.read_bool().unwrap() {
+                let _fh = r.read_opaque(64).unwrap();
+            }
+        }
+        assert!(names.contains(&"seed.txt".to_string()), "names={names:?}");
+        assert!(
+            names.contains(&"中文报告.txt".to_string()),
+            "names={names:?}"
+        );
+    }
+
+    // 4c. CREATE + out-of-order random-offset WRITE + COMMIT + READ.
+    let mut cr_args = XdrWriter::new();
+    cr_args.write_opaque(&root_fh);
+    cr_args.write_string("seek_rw.bin");
+    cr_args.write_u32(create_mode::GUARDED);
+    write_empty_sattr3(&mut cr_args);
+    let cr_rep = rpc_call(
+        &mut nfs_conn,
+        4,
+        PROG_NFS,
+        NFS_V3,
+        nfs_proc::CREATE,
+        &cr_args.into_vec(),
+    )
+    .await;
+    let file_fh = {
+        let mut r = XdrReader::new(&cr_rep);
+        assert_eq!(r.read_u32().unwrap(), nfs_stat::NFS3_OK);
+        assert!(r.read_bool().unwrap());
+        r.read_opaque(64).unwrap()
+    };
+
+    for (xid, offset, chunk) in [
+        (5u32, 8u64, b"TAILCABLE".as_slice()),
+        (6u32, 0u64, b"01234567".as_slice()),
+    ] {
+        let mut wr = XdrWriter::new();
+        wr.write_opaque(&file_fh);
+        wr.write_u64(offset);
+        wr.write_u32(chunk.len() as u32);
+        wr.write_u32(stable_how::UNSTABLE);
+        wr.write_opaque(chunk);
+        let rep = rpc_call(
+            &mut nfs_conn,
+            xid,
+            PROG_NFS,
+            NFS_V3,
+            nfs_proc::WRITE,
+            &wr.into_vec(),
+        )
+        .await;
+        let mut r = XdrReader::new(&rep);
+        assert_eq!(r.read_u32().unwrap(), nfs_stat::NFS3_OK);
+        skip_wcc_data(&mut r);
+        assert_eq!(r.read_u32().unwrap(), chunk.len() as u32);
+    }
+
+    let mut cm_args = XdrWriter::new();
+    cm_args.write_opaque(&file_fh);
+    cm_args.write_u64(0);
+    cm_args.write_u32(0);
+    let cm_rep = rpc_call(
+        &mut nfs_conn,
+        7,
+        PROG_NFS,
+        NFS_V3,
+        nfs_proc::COMMIT,
+        &cm_args.into_vec(),
+    )
+    .await;
+    assert_eq!(
+        XdrReader::new(&cm_rep).read_u32().unwrap(),
+        nfs_stat::NFS3_OK
+    );
+
+    let mut rd_args = XdrWriter::new();
+    rd_args.write_opaque(&file_fh);
+    rd_args.write_u64(4);
+    rd_args.write_u32(13);
+    let rd_rep = rpc_call(
+        &mut nfs_conn,
+        8,
+        PROG_NFS,
+        NFS_V3,
+        nfs_proc::READ,
+        &rd_args.into_vec(),
+    )
+    .await;
+    {
+        let mut r = XdrReader::new(&rd_rep);
+        assert_eq!(r.read_u32().unwrap(), nfs_stat::NFS3_OK);
+        skip_post_op_attr(&mut r);
+        assert_eq!(r.read_u32().unwrap(), 13);
+        assert!(r.read_bool().unwrap()); // eof
+        assert_eq!(r.read_opaque(1024).unwrap(), b"4567TAILCABLE");
+    }
+    assert_eq!(
+        std::fs::read(vol_dir.join("seek_rw.bin")).expect("read physical seek_rw.bin"),
+        b"01234567TAILCABLE"
+    );
+
+    // 4d. Virtualized macOS junk (`.DS_Store` & `._seed.txt`) succeeds over NFSv3 without
+    //     creating physical files on the USB drive!
+    for (idx, junk_name) in [".DS_Store", "._seed.txt"].into_iter().enumerate() {
+        let mut jcr = XdrWriter::new();
+        jcr.write_opaque(&root_fh);
+        jcr.write_string(junk_name);
+        jcr.write_u32(create_mode::UNCHECKED);
+        write_empty_sattr3(&mut jcr);
+        let jrep = rpc_call(
+            &mut nfs_conn,
+            20 + idx as u32,
+            PROG_NFS,
+            NFS_V3,
+            nfs_proc::CREATE,
+            &jcr.into_vec(),
+        )
+        .await;
+        assert_eq!(XdrReader::new(&jrep).read_u32().unwrap(), nfs_stat::NFS3_OK);
+        assert!(
+            !vol_dir.join(junk_name).exists(),
+            "virtualized macOS junk {junk_name} must not pollute physical USB drive"
+        );
+    }
+
+    // Both MOUNTv3 + NFSv3 connections hit the cached StorageExportRoot (1 total resolve!).
+    assert_eq!(
+        resolver.calls.load(Ordering::SeqCst),
+        1,
+        "MOUNTv3 + NFSv3 streams must reuse cached StorageExportRoot"
+    );
+
+    // 5. Verify shared NfsExportState is cached on HostHotplugBridge and cleanly evicted on
+    //    USB hotplug Disconnected (releasing cached OS file handles for Windows!).
+    let host_bridge = host_daemon.hotplug_bridge().expect("host hotplug bridge");
+    assert!(
+        host_bridge
+            .nfs_exports()
+            .lock()
+            .expect("lock")
+            .contains_key("3635-13.1"),
+        "expected NfsExportState cached for active busid 3635-13.1"
+    );
+
+    drop(nfs_conn);
+
+    host_bridge
+        .handle_hotplug_event(HotplugEvent::Disconnected {
+            device_id: usb_dev.device_id.clone(),
+            last_known: Some(usb_dev.clone()),
+        })
+        .await;
+    assert!(
+        host_bridge
+            .nfs_exports()
+            .lock()
+            .expect("lock")
+            .get("3635-13.1")
+            .is_none(),
+        "HotplugEvent::Disconnected must evict NfsExportState and clear open handles"
+    );
+    assert!(
+        host_bridge
+            .storage_exports()
+            .lock()
+            .expect("lock")
+            .get("3635-13.1")
+            .is_none(),
+        "HotplugEvent::Disconnected must evict cached StorageExportRoot"
+    );
+
+    // 6. Clean Detach shuts down the local bridge cleanly (both IPv4 & IPv6 listeners closed).
+    assert!(matches!(
+        IpcClient::call(
+            client_services.ipc.endpoint(),
+            IpcRequest::Detach {
+                attachment_id: attachment.attachment_id,
+            },
+        )
+        .await
+        .expect("detach"),
+        IpcResponse::Detached { .. }
+    ));
+    assert!(
+        TcpStream::connect(bridge_addr).await.is_err(),
+        "NFSv3 bridge IPv4 listener should be closed after Detach"
+    );
+
+    client_services.shutdown().await;
+    host_services.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
