@@ -207,7 +207,7 @@ async fn tailcable_share_port(
         return Err("Physical port must not be empty".to_string());
     }
     let args = build_share_args(&req);
-    let res = state.run_cli(&app, args, 10).await?;
+    let res = state.run_cli(&app, args, 20).await?;
     if res.code != Some(0) {
         return Err(extract_error_message(
             &res.stderr,
@@ -316,7 +316,9 @@ async fn tailcable_down(app: AppHandle, state: State<'_, BridgeState>) -> Result
     let ipc_result = state
         .run_cli(&app, vec!["--json".into(), "down".into()], 6)
         .await;
-    state.stop_managed_daemon().await;
+    state
+        .wait_or_stop_managed_daemon(std::time::Duration::from_millis(400))
+        .await;
     if let Ok(res) = ipc_result {
         if res.code != Some(0) {
             // If we killed our managed daemon cleanly, treat offline errors as success.
@@ -829,7 +831,7 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::Exit) {
             let state = app_handle.state::<BridgeState>();
-            state.kill_managed_daemon_sync();
+            state.kill_managed_daemon_sync(app_handle);
             state.kill_managed_fix_sync();
         }
     });

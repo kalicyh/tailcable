@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -430,12 +430,71 @@ impl BridgeState {
         }
     }
 
-    /// Best-effort synchronous kill called from `RunEvent::Exit` so no orphaned
-    /// `tailcable up` process remains after closing the desktop app.
-    pub fn kill_managed_daemon_sync(&self) {
+    /// Waits briefly for a gracefully shutting-down daemon (e.g. after `tailcable down`)
+    /// to exit on its own so its LAN goodbye beacon and WebDAV/VHCI cleanup finish cleanly,
+    /// falling back to force-kill if it exceeds `grace`.
+    pub async fn wait_or_stop_managed_daemon(&self, grace: Duration) {
+        let mut guard = self.daemon.lock().await;
+        if let Some(mut managed) = guard.take() {
+            if timeout(grace, managed.child.wait()).await.is_err() {
+                let _ = managed.child.start_kill();
+                let _ = timeout(Duration::from_secs(2), managed.child.wait()).await;
+            }
+        }
         if let Ok(mut pid_guard) = self.daemon_pid.lock() {
-            if let Some(pid) = pid_guard.take() {
-                terminate_pid_sync(pid);
+            *pid_guard = None;
+        }
+    }
+
+    /// Best-effort graceful-then-force synchronous shutdown called from `RunEvent::Exit`.
+    /// First invokes `<cli> [--ipc <ep>] down` and waits up to 400 ms so the daemon can
+    /// broadcast its instant LAN goodbye beacon and unmount WebDAV/VHCI cleanly, then falls
+    /// back to `kill`/`taskkill` so app exit is always snappy (`<= 400 ms`) and leaves no orphans.
+    pub fn kill_managed_daemon_sync(&self, app: &AppHandle) {
+        let Some(pid) = self.daemon_pid.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+
+        let current_exe = std::env::current_exe().ok();
+        let resolved_bin = self
+            .resolved_bin
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|p| p.is_file() && !is_same_executable(p, current_exe.as_deref()));
+
+        let mut exited_gracefully = false;
+        if let Some(bin) = resolved_bin {
+            let down_args = self.with_global_args(vec!["down".to_string()]);
+            let workdir = ensure_writable_workdir(app);
+            exited_gracefully = run_graceful_down_sync(
+                &bin,
+                &down_args,
+                &workdir,
+                Duration::from_millis(400),
+                || {
+                    self.daemon
+                        .try_lock()
+                        .ok()
+                        .map(|mut guard| match guard.as_mut() {
+                            None => true,
+                            Some(m) => {
+                                let exited = m.child.try_wait().ok().flatten().is_some();
+                                if exited {
+                                    *guard = None;
+                                }
+                                exited
+                            }
+                        })
+                        .unwrap_or(false)
+                },
+            );
+        }
+
+        if !exited_gracefully {
+            terminate_pid_sync(pid);
+            if let Ok(mut guard) = self.daemon.try_lock() {
+                *guard = None;
             }
         }
     }
@@ -603,6 +662,7 @@ impl BridgeState {
                         if let Ok(Some(status)) = managed.child.try_wait() {
                             let code = status.code();
                             *guard = None;
+                            drop(guard);
                             if let Ok(mut pid_guard) = state.daemon_pid.lock() {
                                 *pid_guard = None;
                             }
@@ -865,6 +925,73 @@ pub struct CliOutput {
     pub code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+}
+
+/// Runs `<bin> <args>` (e.g. `tailcable down`) synchronously with a strict wall-clock
+/// budget (`max_wait`, polling every 25 ms) so `RunEvent::Exit` triggers a graceful
+/// daemon shutdown (LAN goodbye beacon + WebDAV/VHCI unmount) without ever stalling exit.
+fn run_graceful_down_sync<F>(
+    bin: &Path,
+    args: &[String],
+    workdir: &Path,
+    max_wait: Duration,
+    mut daemon_exited: F,
+) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args)
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let Ok(mut down_child) = cmd.spawn() else {
+        return daemon_exited();
+    };
+
+    let deadline = Instant::now() + max_wait;
+    let mut down_finished = false;
+    let mut down_failed = false;
+
+    loop {
+        if daemon_exited() {
+            if !down_finished && down_child.try_wait().ok().flatten().is_none() {
+                let _ = down_child.kill();
+                let _ = down_child.wait();
+            }
+            return true;
+        }
+
+        if !down_finished {
+            if let Ok(Some(status)) = down_child.try_wait() {
+                down_finished = true;
+                down_failed = !status.success();
+            }
+        }
+
+        if down_failed || Instant::now() >= deadline {
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+
+    if !down_finished && down_child.try_wait().ok().flatten().is_none() {
+        let _ = down_child.kill();
+        let _ = down_child.wait();
+    }
+
+    daemon_exited()
 }
 
 #[cfg(unix)]
@@ -2197,5 +2324,46 @@ mod tests {
         assert!(state
             .try_acquire_fix_slot(DoctorFixAction::MacosBuildMicrovm)
             .is_ok());
+    }
+
+    #[test]
+    fn graceful_down_sync_exits_fast_when_daemon_stops_and_respects_budget() {
+        let workdir = std::env::temp_dir();
+
+        // Fast-exit helper: when daemon reports exited on poll 2, finishes well under 400ms.
+        let start = Instant::now();
+        let mut polls = 0u32;
+        #[cfg(unix)]
+        let (bin, args): (&Path, Vec<String>) = (
+            if Path::new("/usr/bin/true").is_file() {
+                Path::new("/usr/bin/true")
+            } else {
+                Path::new("/bin/true")
+            },
+            Vec::new(),
+        );
+        #[cfg(target_os = "windows")]
+        let (bin, args): (&Path, Vec<String>) = (
+            Path::new("cmd.exe"),
+            vec!["/C".to_string(), "exit".to_string(), "0".to_string()],
+        );
+        let ok = run_graceful_down_sync(bin, &args, &workdir, Duration::from_millis(400), || {
+            polls += 1;
+            polls >= 2
+        });
+        assert!(ok);
+        assert!(start.elapsed() < Duration::from_millis(350));
+
+        // Missing binary returns false immediately without blocking.
+        let missing_start = Instant::now();
+        let ok_missing = run_graceful_down_sync(
+            Path::new("/nonexistent-tailcable-down-bin"),
+            &[],
+            &workdir,
+            Duration::from_millis(400),
+            || false,
+        );
+        assert!(!ok_missing);
+        assert!(missing_start.elapsed() < Duration::from_millis(100));
     }
 }

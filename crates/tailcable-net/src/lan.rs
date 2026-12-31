@@ -42,19 +42,19 @@ pub const LAN_PAIRING_CODE_TTL: Duration = Duration::from_secs(300);
 /// Maximum consecutive failed PIN attempts before a pairing code is locked out.
 pub const LAN_PAIRING_MAX_ATTEMPTS: u32 = 5;
 
-/// Stale timeout after which an unseen discovered LAN peer is pruned (10 seconds).
-pub const LAN_DISCOVERY_STALE_TTL: Duration = Duration::from_secs(10);
+/// Stale timeout after which an unseen discovered LAN peer is pruned (5 seconds).
+pub const LAN_DISCOVERY_STALE_TTL: Duration = Duration::from_secs(5);
 
 /// Maximum time a 1-click pairing confirmation request waits for the remote user to approve (60s).
 pub const LAN_CONFIRM_PAIR_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Default interval between background TCP liveness probes for paired LAN peers (3 seconds).
-pub const DEFAULT_LAN_LIVENESS_PROBE_INTERVAL: Duration = Duration::from_secs(3);
+/// Default interval between background TCP liveness probes for paired LAN peers (2 seconds).
+pub const DEFAULT_LAN_LIVENESS_PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Default TCP connect timeout per background LAN peer liveness probe (800 ms).
 pub const DEFAULT_LAN_LIVENESS_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 
-const LAN_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
+const LAN_DISCOVERY_INTERVAL: Duration = Duration::from_millis(1500);
 const LAN_BEACON_MAGIC: &str = "tailcable-lan-v1";
 const PAIR_PROTOCOL_VERSION: u16 = 1;
 const AUTH_PROTOCOL_VERSION: u16 = 1;
@@ -335,9 +335,17 @@ impl LanSharedState {
             || hostname.len() > MAX_BEACON_HOSTNAME_LEN
             || os.is_empty()
             || os.len() > MAX_BEACON_OS_LEN
-            || beacon.pair_port == 0
+            || (!beacon.goodbye && beacon.pair_port == 0)
         {
             return false;
+        }
+
+        if beacon.goodbye {
+            self.discovered.remove(node_id);
+            if self.paired.contains_key(node_id) {
+                self.mark_peer_unreachable(node_id, now);
+            }
+            return true;
         }
 
         self.prune_stale_discovered(now);
@@ -431,9 +439,26 @@ struct BackgroundTasks {
     handles: Vec<JoinHandle<()>>,
 }
 
+impl BackgroundTasks {
+    async fn shutdown(mut self) {
+        self.shutdown_tx.send_replace(true);
+        let handles = std::mem::take(&mut self.handles);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        for mut handle in handles {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() || tokio::time::timeout(rem, &mut handle).await.is_err() {
+                handle.abort();
+                // Wait briefly for the aborted task to drop any SO_REUSEPORT UDP/TCP sockets
+                // before `send_lan_goodbye_beacon` fires.
+                let _ = tokio::time::timeout(Duration::from_millis(25), &mut handle).await;
+            }
+        }
+    }
+}
+
 impl Drop for BackgroundTasks {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         for handle in &self.handles {
             handle.abort();
         }
@@ -1271,22 +1296,35 @@ impl MeshTransport for LanTransport {
             run_pair_server(pair_listener, pair_state, pair_cfg, pair_shutdown).await;
         }));
 
-        // Spawn UDP multicast/broadcast auto-discovery (best-effort; never fails start in sandboxes)
+        // Bind UDP multicast/broadcast discovery socket BEFORE spawning so the kernel UDP
+        // receive buffer is active immediately when `start()` returns (best-effort in sandboxes).
         if self.config.enable_discovery && self.config.discovery_port > 0 {
-            let disc_state = Arc::clone(&self.state);
-            let disc_cfg = self.config.clone();
-            let disc_local = local_identity.clone();
-            let disc_shutdown = shutdown_rx.clone();
-            handles.push(tokio::spawn(async move {
-                run_discovery_loop(
-                    disc_state,
-                    disc_local,
-                    disc_cfg,
-                    actual_pair_port,
-                    disc_shutdown,
-                )
-                .await;
-            }));
+            match create_discovery_socket(self.config.discovery_port) {
+                Ok(disc_socket) => {
+                    let disc_state = Arc::clone(&self.state);
+                    let disc_cfg = self.config.clone();
+                    let disc_local = local_identity.clone();
+                    let disc_shutdown = shutdown_rx.clone();
+                    handles.push(tokio::spawn(async move {
+                        run_discovery_loop(
+                            disc_socket,
+                            disc_state,
+                            disc_local,
+                            disc_cfg,
+                            actual_pair_port,
+                            disc_shutdown,
+                        )
+                        .await;
+                    }));
+                }
+                Err(err) => {
+                    debug!(
+                        port = self.config.discovery_port,
+                        error = %err,
+                        "LAN UDP discovery socket unavailable; continuing without auto-discovery"
+                    );
+                }
+            }
         }
 
         // Spawn lightweight background liveness prober for persisted paired peers
@@ -1387,7 +1425,9 @@ impl MeshTransport for LanTransport {
             }
         };
 
-        if let Some((port, rtt_ms)) = authenticated_probe_peer(&target, PING_PROBE_TIMEOUT).await {
+        if let ProbeOutcome::Reachable { port, rtt_ms } =
+            authenticated_probe_peer(&target, PING_PROBE_TIMEOUT).await
+        {
             let mut guard = lock_unpoison(&self.state);
             if guard.paired.contains_key(&target.node_id) {
                 guard.mark_peer_reachable(&target.node_id, Some(rtt_ms), Instant::now());
@@ -1530,14 +1570,52 @@ impl MeshTransport for LanTransport {
     }
 
     async fn shutdown(&self) -> Result<()> {
+        // Snapshot identity & peer IPs before tearing down background tasks.
+        let goodbye_ctx = if self.config.enable_discovery && self.config.discovery_port > 0 {
+            let guard = lock_unpoison(&self.state);
+            guard.local.clone().map(|local| {
+                let mut peer_ips: Vec<Ipv4Addr> = Vec::new();
+                for peer in guard.paired.values() {
+                    if let IpAddr::V4(v4) = peer.last_ip {
+                        if !peer_ips.contains(&v4) {
+                            peer_ips.push(v4);
+                        }
+                    }
+                }
+                for disc in guard.discovered.values() {
+                    if let IpAddr::V4(v4) = disc.lan_ip {
+                        if !peer_ips.contains(&v4) {
+                            peer_ips.push(v4);
+                        }
+                    }
+                }
+                (local, peer_ips)
+            })
+        } else {
+            None
+        };
+        let pair_port = self.bound_pair_port.load(Ordering::Acquire);
+
+        // Stop and join background discovery/pairing/probe tasks FIRST so all local sockets
+        // close cleanly and no trailing normal heartbeat beacon can race after our goodbye packet.
         let bg = {
             let mut guard = lock_unpoison(&self.tasks);
             guard.take()
         };
         if let Some(tasks) = bg {
-            // Drop sends `shutdown_tx = true` and aborts all background handles.
-            drop(tasks);
+            tasks.shutdown().await;
         }
+
+        // Best-effort rapid UDP goodbye beacon (< 5ms) so LAN peers immediately mark this node
+        // offline instead of waiting for TCP liveness probes or discovery TTL expiry.
+        if let Some((local, peer_ips)) = goodbye_ctx {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(50),
+                send_lan_goodbye_beacon(&local, &self.config, pair_port, &peer_ips),
+            )
+            .await;
+        }
+
         self.bound_pair_port.store(0, Ordering::Release);
         {
             let mut guard = lock_unpoison(&self.state);
@@ -1630,7 +1708,11 @@ async fn run_pair_server(
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PAIR_HANDSHAKES));
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
@@ -2358,9 +2440,25 @@ struct PeerProbeTarget {
 }
 
 enum PortProbeOutcome {
-    Reachable { port: u16, rtt_ms: f32 },
+    Reachable {
+        port: u16,
+        rtt_ms: f32,
+    },
+    /// Explicit OS TCP RST (`ErrorKind::ConnectionRefused`) proving no daemon is listening.
+    Refused,
     FailedFast,
     TimedOut,
+}
+
+enum ProbeOutcome {
+    Reachable {
+        port: u16,
+        rtt_ms: f32,
+    },
+    /// Every configured port explicitly returned `ErrorKind::ConnectionRefused` (TCP RST).
+    Refused,
+    /// Timeout, proxy EOF, or authentication failure.
+    Unreachable,
 }
 
 async fn run_liveness_probe_loop(
@@ -2409,17 +2507,24 @@ async fn probe_paired_peers_once(state: &Arc<Mutex<LanSharedState>>, probe_timeo
 
         let mut to_probe = Vec::new();
         for peer in paired_snapshot {
-            if guard.discovered.contains_key(&peer.node_id) {
-                // Fresh UDP discovery beacon within TTL already proves LAN reachability.
-                guard.mark_peer_reachable(&peer.node_id, None, probe_started_at);
-            } else if let Ok(secret) = peer.secret_bytes() {
+            if let Ok(secret) = peer.secret_bytes() {
+                let disc = guard.discovered.get(&peer.node_id);
+                let ip = disc.map(|d| d.lan_ip).unwrap_or(peer.last_ip);
+                let control_port = disc
+                    .map(|d| d.control_port)
+                    .filter(|&p| p > 0)
+                    .unwrap_or(peer.control_port);
+                let pair_port = disc
+                    .map(|d| d.pair_port)
+                    .filter(|&p| p > 0)
+                    .unwrap_or(peer.pair_port);
                 to_probe.push(PeerProbeTarget {
                     local: local.clone(),
                     node_id: peer.node_id,
                     secret,
-                    ip: peer.last_ip,
-                    control_port: peer.control_port,
-                    pair_port: peer.pair_port,
+                    ip,
+                    control_port,
+                    pair_port,
                 });
             }
         }
@@ -2437,8 +2542,8 @@ async fn probe_paired_peers_once(state: &Arc<Mutex<LanSharedState>>, probe_timeo
         let sem = Arc::clone(&sem);
         set.spawn(async move {
             let _permit = sem.acquire_owned().await.ok();
-            let res = authenticated_probe_peer(&target, probe_timeout).await;
-            (target.node_id, res.map(|(_, rtt_ms)| rtt_ms))
+            let outcome = authenticated_probe_peer(&target, probe_timeout).await;
+            (target.node_id, outcome)
         });
     }
 
@@ -2456,12 +2561,12 @@ async fn probe_paired_peers_once(state: &Arc<Mutex<LanSharedState>>, probe_timeo
     }
     guard.prune_stale_discovered(finished_at);
 
-    for (node_id, rtt_ms) in results {
+    for (node_id, outcome) in results {
         if !guard.paired.contains_key(&node_id) {
             continue;
         }
         // Do not let an in-flight probe clobber a newer state update (e.g., fresh pairing,
-        // successful dial, or authenticated inbound connection).
+        // successful dial, authenticated inbound connection, or goodbye beacon).
         if guard
             .probe_reachable
             .get(&node_id)
@@ -2469,12 +2574,27 @@ async fn probe_paired_peers_once(state: &Arc<Mutex<LanSharedState>>, probe_timeo
         {
             continue;
         }
-        match rtt_ms {
-            Some(rtt) => guard.mark_peer_reachable(&node_id, Some(rtt), finished_at),
-            None => {
-                if guard.discovered.contains_key(&node_id) {
+        match outcome {
+            ProbeOutcome::Reachable { rtt_ms, .. } => {
+                guard.mark_peer_reachable(&node_id, Some(rtt_ms), finished_at);
+            }
+            ProbeOutcome::Refused => {
+                // Explicit TCP RST on all ports proves no TailCable daemon is listening:
+                // immediately evict any cached UDP beacon and mark offline.
+                guard.discovered.remove(&node_id);
+                guard.mark_peer_unreachable(&node_id, finished_at);
+            }
+            ProbeOutcome::Unreachable => {
+                // Only keep reachable if a fresh UDP beacon genuinely arrived AFTER this
+                // probe started; never let a stale pre-probe beacon keep a dead peer green.
+                let fresh_beacon_arrived = guard
+                    .discovered
+                    .get(&node_id)
+                    .is_some_and(|d| d.last_seen > probe_started_at);
+                if fresh_beacon_arrived {
                     guard.mark_peer_reachable(&node_id, None, finished_at);
                 } else {
+                    guard.discovered.remove(&node_id);
                     guard.mark_peer_unreachable(&node_id, finished_at);
                 }
             }
@@ -2493,16 +2613,23 @@ async fn probe_paired_peers_once(state: &Arc<Mutex<LanSharedState>>, probe_timeo
 async fn authenticated_probe_peer(
     target: &PeerProbeTarget,
     probe_timeout: Duration,
-) -> Option<(u16, f32)> {
+) -> ProbeOutcome {
     let deadline = Instant::now() + probe_timeout;
+    let mut attempted = 0usize;
+    let mut refused = 0usize;
 
     if target.control_port > 0 {
+        attempted += 1;
         match authenticated_probe_control_port(target, probe_timeout).await {
-            PortProbeOutcome::Reachable { port, rtt_ms } => return Some((port, rtt_ms)),
-            PortProbeOutcome::TimedOut => return None,
+            PortProbeOutcome::Reachable { port, rtt_ms } => {
+                return ProbeOutcome::Reachable { port, rtt_ms };
+            }
+            PortProbeOutcome::TimedOut => return ProbeOutcome::Unreachable,
+            PortProbeOutcome::Refused => {
+                refused += 1;
+            }
             PortProbeOutcome::FailedFast => {
-                // Fast refusal / EOF (e.g. control_port not bound yet): fall back to pair_port
-                // within the remaining probe timeout budget.
+                // Fast non-refusal failure (e.g. proxy EOF or mismatch): fall back to pair_port.
             }
         }
     }
@@ -2510,11 +2637,24 @@ async fn authenticated_probe_peer(
     if target.pair_port > 0 && target.pair_port != target.control_port {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if !remaining.is_zero() {
-            return authenticated_probe_pair_port(target, remaining).await;
+            attempted += 1;
+            match authenticated_probe_pair_port(target, remaining).await {
+                PortProbeOutcome::Reachable { port, rtt_ms } => {
+                    return ProbeOutcome::Reachable { port, rtt_ms };
+                }
+                PortProbeOutcome::Refused => {
+                    refused += 1;
+                }
+                PortProbeOutcome::FailedFast | PortProbeOutcome::TimedOut => {}
+            }
         }
     }
 
-    None
+    if attempted > 0 && refused == attempted {
+        ProbeOutcome::Refused
+    } else {
+        ProbeOutcome::Unreachable
+    }
 }
 
 async fn authenticated_probe_control_port(
@@ -2527,6 +2667,9 @@ async fn authenticated_probe_control_port(
 
     let mut stream = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
         Ok(Ok(stream)) => stream,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+            return PortProbeOutcome::Refused;
+        }
         Ok(Err(_)) => return PortProbeOutcome::FailedFast,
         Err(_) => return PortProbeOutcome::TimedOut,
     };
@@ -2593,18 +2736,24 @@ async fn authenticated_probe_control_port(
 async fn authenticated_probe_pair_port(
     target: &PeerProbeTarget,
     timeout: Duration,
-) -> Option<(u16, f32)> {
+) -> PortProbeOutcome {
     let t0 = Instant::now();
     let deadline = t0 + timeout;
     let addr = SocketAddr::new(target.ip, target.pair_port);
 
-    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(addr))
-        .await
-        .ok()?
-        .ok()?;
+    let mut stream = match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+            return PortProbeOutcome::Refused;
+        }
+        Ok(Err(_)) => return PortProbeOutcome::FailedFast,
+        Err(_) => return PortProbeOutcome::TimedOut,
+    };
     let _ = stream.set_nodelay(true);
 
-    let nonce_c: [u8; 32] = random_bytes().ok()?;
+    let Ok(nonce_c) = random_bytes::<32>() else {
+        return PortProbeOutcome::FailedFast;
+    };
     let hello = PairClientHello {
         version: PAIR_PROTOCOL_VERSION,
         mode: PairRequestMode::Ping,
@@ -2620,30 +2769,37 @@ async fn authenticated_probe_pair_port(
 
     let rem_write = deadline.saturating_duration_since(Instant::now());
     if rem_write.is_zero() {
-        return None;
+        return PortProbeOutcome::TimedOut;
     }
-    tokio::time::timeout(rem_write, write_pair_msg(&mut stream, &hello))
-        .await
-        .ok()?
-        .ok()?;
+    match tokio::time::timeout(rem_write, write_pair_msg(&mut stream, &hello)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return PortProbeOutcome::FailedFast,
+        Err(_) => return PortProbeOutcome::TimedOut,
+    }
 
     let rem_read = deadline.saturating_duration_since(Instant::now());
     if rem_read.is_zero() {
-        return None;
+        return PortProbeOutcome::TimedOut;
     }
-    let reply: PairServerChallenge = tokio::time::timeout(rem_read, read_pair_msg(&mut stream))
-        .await
-        .ok()?
-        .ok()?;
+    let reply: PairServerChallenge =
+        match tokio::time::timeout(rem_read, read_pair_msg(&mut stream)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => return PortProbeOutcome::FailedFast,
+            Err(_) => return PortProbeOutcome::TimedOut,
+        };
 
     let PairServerChallenge::Challenge(body) = reply else {
-        return None;
+        return PortProbeOutcome::FailedFast;
     };
     if body.version != PAIR_PROTOCOL_VERSION || body.node_id != target.node_id {
-        return None;
+        return PortProbeOutcome::FailedFast;
     }
-    let nonce_s = decode_hex_32(&body.nonce_hex)?;
-    let got_mac = decode_hex_32(&body.eph_pub_hex)?;
+    let Some(nonce_s) = decode_hex_32(&body.nonce_hex) else {
+        return PortProbeOutcome::FailedFast;
+    };
+    let Some(got_mac) = decode_hex_32(&body.eph_pub_hex) else {
+        return PortProbeOutcome::FailedFast;
+    };
     let expected_mac = compute_auth_mac(
         &target.secret,
         b"tailcable-lan-ping-v1:server",
@@ -2653,15 +2809,22 @@ async fn authenticated_probe_pair_port(
         &nonce_s,
     );
     if constant_time_eq_32(&got_mac, &expected_mac) {
-        Some((target.pair_port, t0.elapsed().as_secs_f32() * 1000.0))
+        PortProbeOutcome::Reachable {
+            port: target.pair_port,
+            rtt_ms: t0.elapsed().as_secs_f32() * 1000.0,
+        }
     } else {
-        None
+        PortProbeOutcome::FailedFast
     }
 }
 
 // ============================================================================
 // UDP Multicast + Broadcast LAN Auto-Discovery
 // ============================================================================
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct LanBeacon {
@@ -2672,6 +2835,64 @@ struct LanBeacon {
     control_port: u16,
     data_port: u16,
     pair_port: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    goodbye: bool,
+}
+
+async fn send_lan_goodbye_beacon(
+    local: &LocalNodeIdentity,
+    cfg: &LanConfig,
+    actual_pair_port: u16,
+    known_peer_ips: &[Ipv4Addr],
+) {
+    let beacon = LanBeacon {
+        magic: LAN_BEACON_MAGIC.to_string(),
+        node_id: local.node_id.clone(),
+        hostname: local.hostname.clone(),
+        os: local.os.clone(),
+        control_port: cfg.control_port,
+        data_port: cfg.data_port,
+        pair_port: actual_pair_port,
+        goodbye: true,
+    };
+    let Ok(bytes) = serde_json::to_vec(&beacon) else {
+        return;
+    };
+
+    let Ok(sock) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) else {
+        return;
+    };
+    let _ = sock.set_broadcast(true);
+    let _ = sock.set_multicast_loop_v4(true);
+    if sock
+        .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())
+        .is_err()
+    {
+        return;
+    }
+    if sock.set_nonblocking(true).is_err() {
+        return;
+    }
+    let std_udp: std::net::UdpSocket = sock.into();
+    let Ok(udp) = UdpSocket::from_std(std_udp) else {
+        return;
+    };
+
+    let mcast_target = SocketAddr::from((LAN_MULTICAST_ADDR, cfg.discovery_port));
+    let bcast_target = SocketAddr::from((Ipv4Addr::BROADCAST, cfg.discovery_port));
+    // Send two rapid bursts (~2ms apart, < 5ms total) to guard Wi-Fi/LAN against single UDP drop.
+    for burst in 0..2 {
+        let _ = udp.send_to(&bytes, mcast_target).await;
+        let _ = udp.send_to(&bytes, bcast_target).await;
+        for &peer_ip in known_peer_ips {
+            let _ = udp
+                .send_to(&bytes, SocketAddr::from((peer_ip, cfg.discovery_port)))
+                .await;
+        }
+        if burst == 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
 }
 
 fn create_discovery_socket(port: u16) -> std::io::Result<UdpSocket> {
@@ -2693,24 +2914,13 @@ fn create_discovery_socket(port: u16) -> std::io::Result<UdpSocket> {
 }
 
 async fn run_discovery_loop(
+    socket: UdpSocket,
     state: Arc<Mutex<LanSharedState>>,
     local: LocalNodeIdentity,
     cfg: LanConfig,
     actual_pair_port: u16,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let socket = match create_discovery_socket(cfg.discovery_port) {
-        Ok(s) => s,
-        Err(err) => {
-            debug!(
-                port = cfg.discovery_port,
-                error = %err,
-                "LAN UDP discovery socket unavailable; continuing without auto-discovery"
-            );
-            return;
-        }
-    };
-
     let beacon = LanBeacon {
         magic: LAN_BEACON_MAGIC.to_string(),
         node_id: local.node_id.clone(),
@@ -2719,6 +2929,7 @@ async fn run_discovery_loop(
         control_port: cfg.control_port,
         data_port: cfg.data_port,
         pair_port: actual_pair_port,
+        goodbye: false,
     };
     let Ok(beacon_bytes) = serde_json::to_vec(&beacon) else {
         return;
@@ -2732,7 +2943,11 @@ async fn run_discovery_loop(
     let mut recv_buf = [0u8; 2048];
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     break;
@@ -2741,8 +2956,24 @@ async fn run_discovery_loop(
             _ = interval.tick() => {
                 let _ = socket.send_to(&beacon_bytes, mcast_target).await;
                 let _ = socket.send_to(&beacon_bytes, bcast_target).await;
-                let mut guard = lock_unpoison(&state);
-                guard.prune_stale_discovered(Instant::now());
+                let paired_v4_ips: Vec<Ipv4Addr> = {
+                    let mut guard = lock_unpoison(&state);
+                    guard.prune_stale_discovered(Instant::now());
+                    let mut ips = Vec::new();
+                    for peer in guard.paired.values() {
+                        if let IpAddr::V4(v4) = peer.last_ip {
+                            if !v4.is_unspecified() && !ips.contains(&v4) {
+                                ips.push(v4);
+                            }
+                        }
+                    }
+                    ips
+                };
+                for ip in paired_v4_ips {
+                    let _ = socket
+                        .send_to(&beacon_bytes, SocketAddr::from((ip, cfg.discovery_port)))
+                        .await;
+                }
             }
             recv_res = socket.recv_from(&mut recv_buf) => {
                 match recv_res {
@@ -3509,6 +3740,7 @@ mod tests {
                 control_port: 32410,
                 data_port: 32400,
                 pair_port: 32412,
+                goodbye: false,
             },
             src,
             "self-node",
@@ -3523,6 +3755,7 @@ mod tests {
                 control_port: 32410,
                 data_port: 32400,
                 pair_port: 32412,
+                goodbye: false,
             },
             src,
             "self-node",
@@ -3537,6 +3770,7 @@ mod tests {
                 control_port: 32410,
                 data_port: 32400,
                 pair_port: 32412,
+                goodbye: false,
             },
             src,
             "self-node",
@@ -3551,6 +3785,7 @@ mod tests {
                 control_port: 32410,
                 data_port: 32400,
                 pair_port: 0,
+                goodbye: false,
             },
             src,
             "self-node",
@@ -3568,6 +3803,7 @@ mod tests {
                     control_port: 32410,
                     data_port: 32400,
                     pair_port: 32412,
+                    goodbye: false,
                 },
                 src,
                 "self-node",
@@ -3585,6 +3821,7 @@ mod tests {
                 control_port: 32410,
                 data_port: 32400,
                 pair_port: 32412,
+                goodbye: false,
             },
             src,
             "self-node",
@@ -3772,8 +4009,8 @@ mod tests {
         assert!(!peers_restarted[0].online);
         assert!(peers_restarted[0].link_path.is_none());
 
-        // 4. Fresh UDP discovery beacon marks paired peer reachable even without an open TCP port;
-        //    a failed dial() immediately flips reachable = false and drops stale discovery!
+        // 4. Fresh UDP discovery beacon marks paired peer reachable; a failed dial() immediately
+        //    flips reachable = false and drops stale discovery!
         node_b_restarted.record_discovered_for_test(LanDiscoveredPeer {
             node_id: info_a.node_id.clone(),
             hostname: "host-live".into(),
@@ -3785,7 +4022,6 @@ mod tests {
             paired: true,
             last_seen_ms: unix_ms_now(),
         });
-        node_b_restarted.probe_paired_peers_now().await;
         let peers_disc = node_b_restarted.peers().await.expect("peers discovered");
         assert!(peers_disc[0].online);
         assert!(peers_disc[0]
@@ -3905,5 +4141,221 @@ mod tests {
         hang_task.abort();
         lan.shutdown().await.expect("shutdown");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lan_goodbye_beacon_immediately_evicts_discovered_and_marks_paired_peer_offline() {
+        let mut state = LanSharedState::default();
+        let now = Instant::now();
+        let src = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 88));
+
+        // Backward-compat: legacy beacon JSON without `goodbye` deserializes with `goodbye == false`.
+        let legacy_json = r#"{"magic":"tailcable-lan-v1","node_id":"lan-win","hostname":"KALI","os":"windows","control_port":32410,"data_port":32400,"pair_port":32412}"#;
+        let parsed: LanBeacon = serde_json::from_str(legacy_json).expect("legacy beacon");
+        assert!(!parsed.goodbye);
+
+        state.paired.insert(
+            "lan-win".into(),
+            StoredLanPeer {
+                node_id: "lan-win".into(),
+                hostname: "KALI".into(),
+                os: "windows".into(),
+                last_ip: src,
+                control_port: 32410,
+                data_port: 32400,
+                pair_port: 32412,
+                shared_secret_hex: encode_hex(&[0x42u8; 32]),
+                paired_at_unix_ms: unix_ms_now(),
+            },
+        );
+
+        assert!(state.ingest_beacon(parsed, src, "lan-mac", now));
+        assert!(state.discovered.contains_key("lan-win"));
+        assert!(state.is_peer_online_locked("lan-win"));
+
+        // Goodbye beacon immediately evicts `discovered` and transitions paired peer offline.
+        let t1 = now + Duration::from_millis(20);
+        assert!(state.ingest_beacon(
+            LanBeacon {
+                magic: LAN_BEACON_MAGIC.into(),
+                node_id: "lan-win".into(),
+                hostname: "KALI".into(),
+                os: "windows".into(),
+                control_port: 32410,
+                data_port: 32400,
+                pair_port: 0,
+                goodbye: true,
+            },
+            src,
+            "lan-mac",
+            t1,
+        ));
+        assert!(!state.discovered.contains_key("lan-win"));
+        assert!(!state.is_peer_online_locked("lan-win"));
+    }
+
+    #[tokio::test]
+    async fn lan_probe_refused_immediately_overrides_cached_discovered_entry() {
+        let dir = temp_state_dir("probe-refused");
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        // Reserve two closed ephemeral ports on loopback so TCP connect returns ConnectionRefused.
+        let (closed_ctrl, closed_pair) = {
+            let l1 = TcpListener::bind("127.0.0.1:0").await.expect("bind1");
+            let l2 = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+            (
+                l1.local_addr().expect("a1").port(),
+                l2.local_addr().expect("a2").port(),
+            )
+        };
+
+        let persisted = vec![StoredLanPeer {
+            node_id: "lan-dead-win".into(),
+            hostname: "KALI".into(),
+            os: "windows".into(),
+            last_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: closed_ctrl,
+            data_port: 32400,
+            pair_port: closed_pair,
+            shared_secret_hex: encode_hex(&[0x33u8; 32]),
+            paired_at_unix_ms: unix_ms_now(),
+        }];
+        fs::write(
+            dir.join("lan_peers.json"),
+            serde_json::to_vec_pretty(&persisted).expect("json"),
+        )
+        .expect("write");
+
+        let lan = LanTransport::new(LanConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: 0,
+            data_port: 0,
+            discovery_port: 0,
+            pair_port: 0,
+            enable_discovery: false,
+        })
+        .with_liveness_probe(false)
+        .with_liveness_probe_timeout(Duration::from_millis(300));
+
+        lan.start(MeshConfig::new("mac-observer", &dir))
+            .await
+            .expect("start");
+
+        // Inject a fresh discovered entry (still well inside LAN_DISCOVERY_STALE_TTL = 5s).
+        lan.record_discovered_for_test(LanDiscoveredPeer {
+            node_id: "lan-dead-win".into(),
+            hostname: "KALI".into(),
+            os: "windows".into(),
+            lan_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: closed_ctrl,
+            data_port: 32400,
+            pair_port: closed_pair,
+            paired: true,
+            last_seen_ms: unix_ms_now(),
+        });
+        assert!(lan.peers().await.expect("peers before")[0].online);
+
+        // Probe sees ConnectionRefused on both ports -> MUST immediately evict cached discovery
+        // and flip peer offline without waiting for LAN_DISCOVERY_STALE_TTL!
+        lan.probe_paired_peers_now().await;
+        let peers_after = lan.peers().await.expect("peers after");
+        assert_eq!(peers_after.len(), 1);
+        assert!(!peers_after[0].online);
+        assert!(peers_after[0].link_path.is_none());
+        assert!(lan.discovered_peers().is_empty());
+
+        lan.shutdown().await.expect("shutdown");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lan_transport_shutdown_broadcasts_goodbye_beacon_for_sub_500ms_offline() {
+        let dir_a = temp_state_dir("goodbye-a");
+        let dir_b = temp_state_dir("goodbye-b");
+
+        // Reserve an ephemeral UDP discovery port shared by both nodes on this host.
+        let disc_port = {
+            let tmp = UdpSocket::bind("0.0.0.0:0").await.expect("bind udp");
+            tmp.local_addr().expect("addr").port()
+        };
+
+        let cfg = LanConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: 0,
+            data_port: 0,
+            discovery_port: disc_port,
+            pair_port: 0,
+            enable_discovery: true,
+        };
+
+        // Disable background TCP liveness probing on B so ONLY the UDP goodbye beacon from
+        // A's `shutdown()` can transition A offline in < 500ms!
+        let node_a = LanTransport::new(cfg.clone()).with_liveness_probe(false);
+        let node_b = LanTransport::new(cfg).with_liveness_probe(false);
+
+        let info_a = node_a
+            .start(MeshConfig::new("win-goodbye-host", &dir_a))
+            .await
+            .expect("start A");
+        node_b
+            .start(MeshConfig::new("mac-goodbye-client", &dir_b))
+            .await
+            .expect("start B");
+
+        let pin = node_a.generate_pairing_code().expect("pin");
+        node_b
+            .pair_with_peer(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), node_a.pair_port()),
+                &pin.code,
+            )
+            .await
+            .expect("pair A & B");
+
+        // Seed A in B's discovered table as well (so this test exercises BOTH `discovered`
+        // eviction and `online: true -> false` deterministically even when a host TUN/VPN
+        // suppresses local multicast loopback).
+        node_b.record_discovered_for_test(LanDiscoveredPeer {
+            node_id: info_a.node_id.clone(),
+            hostname: "win-goodbye-host".into(),
+            os: std::env::consts::OS.into(),
+            lan_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            control_port: 0,
+            data_port: 0,
+            pair_port: node_a.pair_port(),
+            paired: true,
+            last_seen_ms: unix_ms_now(),
+        });
+        assert!(node_b.peers().await.expect("peers online")[0].online);
+        assert_eq!(node_b.discovered_peers().len(), 1);
+
+        // Give node B's discovery loop a brief tick to be actively awaiting `recv_from`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Shut down A -> broadcasts UDP goodbye beacon -> B's real discovery socket receives it
+        // and marks A offline in < 500ms!
+        let t0 = Instant::now();
+        node_a.shutdown().await.expect("shutdown A");
+
+        let offline_deadline = t0 + Duration::from_millis(500);
+        loop {
+            let peers = node_b.peers().await.expect("peers after goodbye");
+            if !peers[0].online && node_b.discovered_peers().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < offline_deadline,
+                "node B did not mark node A offline within 500ms of goodbye beacon (peers={peers:?})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "goodbye offline transition took {:?}",
+            t0.elapsed()
+        );
+
+        node_b.shutdown().await.expect("shutdown B");
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

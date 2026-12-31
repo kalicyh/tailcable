@@ -832,6 +832,13 @@ impl HostHotplugBridge {
                     return Ok(());
                 }
                 Err(resolve_err) => {
+                    warn!(
+                        busid = %dev.busid,
+                        vid = format_args!("{:04x}", dev.summary.vid),
+                        pid = format_args!("{:04x}", dev.summary.pid),
+                        error = %resolve_err,
+                        "host Storage Fast-Path volume resolution failed; falling back to raw USB/IP"
+                    );
                     // If the user explicitly unmounted the drive (or volume resolution failed),
                     // try raw USB open as fallback; if raw open also fails, surface the clear
                     // volume-resolution guidance.

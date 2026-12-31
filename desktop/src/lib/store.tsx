@@ -241,7 +241,7 @@ export interface TailCableProviderProps {
 
 export function TailCableProvider({
   bridge: injectedBridge,
-  pollIntervalMs = 3500,
+  pollIntervalMs = 1500,
   autoStart: autoStartProp,
   children,
 }: TailCableProviderProps) {
