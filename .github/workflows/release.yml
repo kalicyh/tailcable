@@ -47,6 +47,7 @@ jobs:
           msystem: MINGW64
           suppress-deprecation-warnings: msystem-mingw64
           update: true
+          cache: true
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-binutils
@@ -70,6 +71,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: crates/tailcable-net-tsnet/go/go.mod
+          cache: true
           cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
 
       - name: Setup Rust (MSVC + MinGW GNU)
@@ -95,7 +97,7 @@ jobs:
           workspaces: |
             .
             desktop/src-tauri
-          key: release-windows-x86_64
+          shared-key: windows-x86_64-unified
 
       - name: Build Release CLI Binary (tailcable.exe via MinGW GNU)
         shell: bash
@@ -360,6 +362,7 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: crates/tailcable-net-tsnet/go/go.mod
+          cache: true
           cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
 
       - name: Setup Rust
@@ -383,13 +386,30 @@ jobs:
           workspaces: |
             .
             desktop/src-tauri
-          key: release-macos-arm64
+          shared-key: macos-arm64-unified
 
       - name: Build Release CLI Binary (target/release/tailcable)
         run: cargo build --release -p tailcable-cli
 
+      - name: Cache Offline ARM64 Micro-VM Bundle
+        id: vm-cache
+        uses: actions/cache@v6
+        with:
+          path: desktop/src-tauri/resources/vm
+          key: macos-arm64-vm-bundle-${{ hashFiles('scripts/fetch-macos-vm-bundle.sh') }}
+
       - name: Fetch & Assemble Offline ARM64 Micro-VM Bundle
+        if: steps.vm-cache.outputs.cache-hit != 'true'
         run: ./scripts/fetch-macos-vm-bundle.sh --out-dir desktop/src-tauri/resources/vm
+
+      - name: Verify Offline ARM64 Micro-VM Bundle Assets
+        run: |
+          set -euo pipefail
+          VM_DIR="desktop/src-tauri/resources/vm"
+          test -x "$VM_DIR/vfkit"
+          test -s "$VM_DIR/vmlinux-arm64"
+          test -s "$VM_DIR/initramfs-arm64.cpio.gz"
+          ls -lh "$VM_DIR/vfkit" "$VM_DIR/vmlinux-arm64" "$VM_DIR/initramfs-arm64.cpio.gz"
 
       - name: Build & Inside-Out Sign TailCable.app
         working-directory: desktop

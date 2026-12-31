@@ -15,11 +15,15 @@ permissions:
 
 jobs:
   windows-x86_64:
-    name: Windows x86_64 CLI (MinGW-w64 GNU + Embedded tsnet)
+    name: Windows x86_64 (CLI + Desktop UI + Pre-release)
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: true
 
       - name: Setup MSYS2 MinGW-w64 x86_64 toolchain
         id: msys2
@@ -28,14 +32,16 @@ jobs:
           msystem: MINGW64
           suppress-deprecation-warnings: msystem-mingw64
           update: true
+          cache: true
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-binutils
             mingw-w64-x86_64-winpthreads
 
-      - name: Configure MinGW-w64 C/Rust linker environment
+      - name: Configure MinGW-w64 C/Rust linker environment (scoped for GNU CLI only)
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $mingwBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "mingw64\bin"
           foreach ($tool in @("x86_64-w64-mingw32-gcc.exe", "x86_64-w64-mingw32-g++.exe", "ar.exe", "objdump.exe")) {
             $toolPath = Join-Path $mingwBin $tool
@@ -43,11 +49,7 @@ jobs:
               throw "Missing expected MinGW-w64 tool: $toolPath"
             }
           }
-          "$mingwBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "CC=$mingwBin\x86_64-w64-mingw32-gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CXX=$mingwBin\x86_64-w64-mingw32-g++.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "AR=$mingwBin\ar.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          "CGO_ENABLED=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "MINGW_BIN=$mingwBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$mingwBin\x86_64-w64-mingw32-gcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS=-C link-arg=-static-libgcc -C link-arg=-Wl,-Bstatic -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
@@ -55,22 +57,45 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: crates/tailcable-net-tsnet/go/go.mod
+          cache: true
           cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
 
-      - name: Setup Rust (x86_64-pc-windows-gnu)
+      - name: Setup Rust (MSVC + MinGW GNU)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-msvc, x86_64-pc-windows-gnu
           components: clippy, rustfmt
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x86_64-gnu
+          workspaces: |
+            .
+            desktop/src-tauri
+          shared-key: windows-x86_64-unified
 
       - name: Print toolchain versions
         shell: bash
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
         run: |
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          echo "MINGW_BIN=$MINGW_BIN"
           echo "CC=$CC"
           echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=$CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER"
           which x86_64-w64-mingw32-gcc objdump
@@ -79,25 +104,47 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Check formatting
+      - name: Check workspace formatting
         shell: bash
         run: cargo fmt --all -- --check
 
       - name: Run Clippy (x86_64-pc-windows-gnu)
         shell: bash
-        run: cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
+        run: |
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          cargo clippy --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
 
       - name: Run Workspace Tests (x86_64-pc-windows-gnu)
         shell: bash
-        run: cargo test --workspace --target x86_64-pc-windows-gnu
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
+        run: |
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          cargo test --workspace --target x86_64-pc-windows-gnu
 
-      - name: Build Release Binary (tailcable.exe)
+      - name: Build Release Binary (tailcable.exe via MinGW GNU)
         shell: bash
-        run: cargo build --release -p tailcable-cli --target x86_64-pc-windows-gnu
+        env:
+          CC: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-gcc.exe
+          CXX: ${{ env.MINGW_BIN }}\x86_64-w64-mingw32-g++.exe
+          AR: ${{ env.MINGW_BIN }}\ar.exe
+          CGO_ENABLED: "1"
+        run: |
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
+          cargo build --release -p tailcable-cli --target x86_64-pc-windows-gnu
 
       - name: Verify Zero MinGW Runtime DLL Dependencies
         shell: bash
         run: |
+          export PATH="$(cygpath -u "$MINGW_BIN"):$PATH"
           BIN="target/x86_64-pc-windows-gnu/release/tailcable.exe"
           ls -lh "$BIN"
           DLLS="$(objdump -p "$BIN" | grep 'DLL Name:')"
@@ -142,37 +189,6 @@ jobs:
           path: target/x86_64-pc-windows-gnu/release/tailcable.exe
           retention-days: 7
 
-  windows-desktop-ui:
-    name: Windows x86_64 Desktop UI (Tauri v2 + React)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: desktop/pnpm-lock.yaml
-
-      - name: Setup Rust (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-          components: clippy, rustfmt
-
-      - name: Cache Cargo artifacts (desktop/src-tauri)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-          key: windows-desktop-ui-msvc
-
       - name: Install frontend dependencies, typecheck, test & build
         shell: pwsh
         working-directory: desktop
@@ -184,138 +200,29 @@ jobs:
           pnpm test
           pnpm build
 
-      - name: Check formatting, clippy & tests (desktop/src-tauri)
+      - name: Check formatting, clippy & tests (desktop/src-tauri via MSVC)
         shell: pwsh
         working-directory: desktop/src-tauri
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
+          cargo clippy --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+          cargo test --target x86_64-pc-windows-msvc
 
-  macos-arm64:
-    name: macOS ARM64 (Workspace + Tauri v2 Desktop UI)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: crates/tailcable-net-tsnet/go/go.mod
-          cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: desktop/pnpm-lock.yaml
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            desktop/src-tauri
-          key: macos-arm64
-
-      - name: Check shell script syntax
-        run: |
-          bash -n scripts/fetch-macos-vm-bundle.sh
-          bash -n scripts/build-macos-microvm.sh
-
-      - name: Check workspace formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run workspace Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run workspace tests
-        run: cargo test --workspace
-
-      - name: Install desktop frontend dependencies, typecheck, test & build
-        working-directory: desktop
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm typecheck
-          pnpm test
-          pnpm build
-
-      - name: Check desktop/src-tauri formatting, clippy & tests
-        working-directory: desktop/src-tauri
-        run: |
-          cargo fmt --check
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-
-  prerelease-windows-x86_64:
-    name: Publish Rolling Windows Pre-release (Single-File TailCable.exe)
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [windows-x86_64, windows-desktop-ui]
-    permissions:
-      contents: write
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: true
-
-      - name: Download prebuilt Windows CLI artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: tailcable-windows-x86_64
-          path: prebuilt-cli
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: desktop/pnpm-lock.yaml
-
-      - name: Setup Rust (x86_64-pc-windows-msvc)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Cargo artifacts (desktop/src-tauri)
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-          key: windows-desktop-ui-msvc
-
-      - name: Build Frontend & Single-File Embedded TailCable.exe
+      - name: Build Single-File Embedded TailCable.exe (Pre-release)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         working-directory: desktop
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          pnpm install --frozen-lockfile
-          pnpm build
-          $env:TAILCABLE_EMBED_CLI_BIN = (Resolve-Path "..\prebuilt-cli\tailcable.exe").Path
-          Write-Host "Embedding prebuilt CLI into TailCable.exe: $env:TAILCABLE_EMBED_CLI_BIN"
+          $env:TAILCABLE_EMBED_CLI_BIN = (Resolve-Path "..\target\x86_64-pc-windows-gnu\release\tailcable.exe").Path
+          Write-Host "Embedding standalone CLI into TailCable.exe: $env:TAILCABLE_EMBED_CLI_BIN"
           cargo build --release --manifest-path src-tauri\Cargo.toml --target x86_64-pc-windows-msvc --features tauri/custom-protocol
 
       - name: Stage Single-File Windows Pre-release Bundle
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: bash
         run: |
           set -euo pipefail
@@ -357,6 +264,7 @@ jobs:
           EOF
 
       - name: Verify PE GUI Header, Embedded Size, Zip Layout & Generate SHA256SUMS-windows.txt
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -364,7 +272,7 @@ jobs:
 
           $stageDir = "stage\tailcable-prerelease-windows-x86_64"
           $guiExe = "$stageDir\TailCable.exe"
-          $rawCliExe = "prebuilt-cli\tailcable.exe"
+          $rawCliExe = "target\x86_64-pc-windows-gnu\release\tailcable.exe"
           foreach ($f in @($guiExe, "$stageDir\README.md", "$stageDir\WINDOWS_QUICKSTART.txt", $rawCliExe)) {
             if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
               throw "Missing required pre-release file: $f"
@@ -398,7 +306,7 @@ jobs:
           $cliSize = (Get-Item -LiteralPath $rawCliExe).Length
           Write-Host ("All-in-one TailCable.exe size: {0} bytes (embedded CLI size: {1} bytes)" -f $guiSize, $cliSize)
           if ($guiSize -le $cliSize) {
-            throw "Expected all-in-one TailCable.exe ($guiSize bytes) to be larger than prebuilt tailcable.exe ($cliSize bytes) — embedded CLI missing!"
+            throw "Expected all-in-one TailCable.exe ($guiSize bytes) to be larger than raw tailcable.exe ($cliSize bytes) — embedded CLI missing!"
           }
 
           $zipPath = "dist\tailcable-prerelease-windows-x86_64.zip"
@@ -438,7 +346,8 @@ jobs:
           Get-Content "dist\SHA256SUMS-windows.txt"
 
       - name: Update Rolling prerelease Tag & Generate Notes
-        id: meta
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: prerelease_meta
         shell: bash
         run: |
           set -euo pipefail
@@ -463,10 +372,11 @@ jobs:
           git push -f origin refs/tags/prerelease
 
       - name: Publish Rolling GitHub Pre-release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: prerelease
-          name: TailCable Pre-release (${{ steps.meta.outputs.short_sha }})
+          name: TailCable Pre-release (${{ steps.prerelease_meta.outputs.short_sha }})
           draft: false
           prerelease: true
           make_latest: "false"
@@ -476,3 +386,71 @@ jobs:
           files: |
             dist/tailcable-prerelease-windows-x86_64.zip
             dist/SHA256SUMS-windows.txt
+
+  macos-arm64:
+    name: macOS ARM64 (Workspace + Tauri v2 Desktop UI)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: crates/tailcable-net-tsnet/go/go.mod
+          cache: true
+          cache-dependency-path: crates/tailcable-net-tsnet/go/go.sum
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            desktop/src-tauri
+          shared-key: macos-arm64-unified
+
+      - name: Check shell script syntax
+        run: |
+          bash -n scripts/fetch-macos-vm-bundle.sh
+          bash -n scripts/build-macos-microvm.sh
+
+      - name: Check workspace formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run workspace Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Install desktop frontend dependencies, typecheck, test & build
+        working-directory: desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm build
+
+      - name: Check desktop/src-tauri formatting, clippy & tests
+        working-directory: desktop/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
